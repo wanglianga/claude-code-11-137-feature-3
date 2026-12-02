@@ -1,9 +1,10 @@
 // 渲染共用底层：图集贴片绘制、指定格矩形的区域渲染（导出 / 预览同源）、逐格像素核对。
 // 分块渲染器与逐格直绘都走 drawAtlasTile，保证“接头正确性”只有一套掩码实现。
 
-import type { AtlasInfo, ProjectData, RegionRect, RenderStats, TerrainDef } from '../core/types';
-import { atlasIndexFor, computeMask } from '../core/masks';
+import type { AtlasInfo, MappingEntry, ProjectData, RegionRect, RenderStats, TerrainDef } from '../core/types';
+import { atlasIndexFor, computeMask, mappingEntryFor } from '../core/masks';
 import { cellKey } from '../core/coords';
+import { resolveFrame } from '../core/anim';
 
 export interface AtlasSource {
   /** HTMLCanvasElement（内置图集）或 HTMLImageElement（重开/上传）。 */
@@ -18,9 +19,40 @@ export interface CellRenderInfo {
   terrainId: string;
   mask: number;
   atlasIndex: number;
+  /** 该格是否使用动画映射项。 */
+  animated: boolean;
+  /** 动画格的整数相位偏移（静态格为 0）。 */
+  phase: number;
 }
 
-/** 绘制一个图集贴片到目标矩形，并累计贴片绘制计数。 */
+/** 解析一个映射项在给定拍号下的图集索引（静态项直接返回索引）。 */
+export function resolveEntryIndex(entry: MappingEntry, t: number, phase: number): number {
+  return typeof entry === 'number' ? entry : resolveFrame(entry, t, phase).frame;
+}
+
+/** 绘制一个图集贴片索引到目标矩形，并累计贴片绘制计数。 */
+export function drawIndex(
+  ctx: CanvasRenderingContext2D,
+  atlas: AtlasSource,
+  index: number,
+  dx: number,
+  dy: number,
+  destSize: number,
+  stats?: RenderStats,
+): number {
+  const cols = atlas.info.cols;
+  const col = index % cols;
+  const row = Math.floor(index / cols);
+  const ts = atlas.info.tileSize;
+  ctx.drawImage(atlas.image, col * ts, row * ts, ts, ts, dx, dy, destSize, destSize);
+  if (stats) {
+    stats.frameTileBlits += 1;
+    stats.tileBlitsTotal += 1;
+  }
+  return index;
+}
+
+/** 绘制一个图集贴片到目标矩形（静态掩码路径），并累计贴片绘制计数。 */
 export function drawAtlasTile(
   ctx: CanvasRenderingContext2D,
   atlas: AtlasSource,
@@ -32,26 +64,25 @@ export function drawAtlasTile(
   stats?: RenderStats,
 ): number {
   const index = atlasIndexFor(terrain, mask);
-  const cols = atlas.info.cols;
-  const col = index % cols;
-  const row = Math.floor(index / cols);
-  const ts = atlas.info.tileSize;
-  ctx.drawImage(
-    atlas.image,
-    col * ts,
-    row * ts,
-    ts,
-    ts,
-    dx,
-    dy,
-    destSize,
-    destSize,
-  );
-  if (stats) {
-    stats.frameTileBlits += 1;
-    stats.tileBlitsTotal += 1;
-  }
-  return index;
+  return drawIndex(ctx, atlas, index, dx, dy, destSize, stats);
+}
+
+/** 按映射项（静态或动画）与拍号/相位求当前帧并绘制。 */
+export function drawMapping(
+  ctx: CanvasRenderingContext2D,
+  atlas: AtlasSource,
+  terrain: TerrainDef,
+  mask: number,
+  t: number,
+  phase: number,
+  dx: number,
+  dy: number,
+  destSize: number,
+  stats?: RenderStats,
+): number {
+  const entry = mappingEntryFor(terrain, mask);
+  const index = resolveEntryIndex(entry, t, phase);
+  return drawIndex(ctx, atlas, index, dx, dy, destSize, stats);
 }
 
 export interface RegionRenderResult {
@@ -68,6 +99,7 @@ export interface RegionRenderResult {
  * 按用户指定格矩形把工程渲染到 canvas（导出 PNG 与区域预览共用）。
  * @param scale 相对图集源贴片的倍数（1=源分辨率，2/4=放大导出）。
  * @param visibleOnly true 时跳过隐藏图层（导出行为）；false 用于自检对照。
+ * @param tick 当前全局整数拍；动画格与同拍预览共用该值求帧。
  */
 export function renderRegion(
   canvas: HTMLCanvasElement,
@@ -76,6 +108,7 @@ export function renderRegion(
   rect: RegionRect,
   scale = 1,
   visibleOnly = true,
+  tick = 0,
 ): RegionRenderResult {
   const tilePx = Math.max(1, Math.round(atlas.info.tileSize * scale));
   canvas.width = rect.w * tilePx;
@@ -96,21 +129,25 @@ export function renderRegion(
     ctx.globalAlpha = layer.opacity;
     for (let y = rect.y; y < rect.y + rect.h; y++) {
       for (let x = rect.x; x < rect.x + rect.w; x++) {
-        const tid = layer.cells[cellKey(x, y)];
+        const k = cellKey(x, y);
+        const tid = layer.cells[k];
         if (!tid) continue;
         const terrain = terrainById.get(tid);
         if (!terrain) continue;
         const mask = computeMask(layer, x, y, tid);
-        const index = drawAtlasTile(
+        const entry = mappingEntryFor(terrain, mask);
+        const phase = Number.isSafeInteger(layer.phases?.[k]) ? layer.phases![k] : 0;
+        const animated = typeof entry !== 'number';
+        const index = resolveEntryIndex(entry, tick, phase);
+        drawIndex(
           ctx,
           atlas,
-          terrain,
-          mask,
+          index,
           (x - rect.x) * tilePx,
           (y - rect.y) * tilePx,
           tilePx,
         );
-        cells.push({ x, y, layerId: layer.id, terrainId: tid, mask, atlasIndex: index });
+        cells.push({ x, y, layerId: layer.id, terrainId: tid, mask, atlasIndex: index, animated, phase });
       }
     }
     ctx.restore();

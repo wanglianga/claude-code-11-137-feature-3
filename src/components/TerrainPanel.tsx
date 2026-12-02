@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { useStore } from '../editor/useStore';
 import { TileThumb } from './TileThumb';
 import { Icon } from './Icon';
-import { DIRECTIONS } from '../core/masks';
+import { DIRECTIONS, staticFrameIndex } from '../core/masks';
+import { clipDuration, clipFrameList } from '../core/anim';
 
 function maskShort(mask: number): string {
   if (mask === 0) return '0';
@@ -97,10 +98,13 @@ export function TerrainPanel() {
   }, [atlasDataUrl]);
 
   if (!activeTerrain) return null;
-  const currentIndex = activeTerrain.mapping[selectedMask] ?? 0;
-  const totalTiles = (store.atlas?.info.cols ?? 16) * (store.atlas?.info.rows ?? 4);
+  const entry = activeTerrain.mapping[selectedMask];
+  const currentIndex = staticFrameIndex(activeTerrain, selectedMask);
+  const activeClip = typeof entry === 'number' ? null : entry;
+  const totalTiles = (store.atlas?.info.cols ?? 16) * (store.atlas?.info.rows ?? 8);
 
   const pickAtlasTile = (index: number) => {
+    // 点选图集贴片：把该掩码槽设为静态索引（会移除此槽的动画片段）。
     store.setMappingEntry(activeTerrain.id, selectedMask, index);
   };
 
@@ -136,7 +140,7 @@ export function TerrainPanel() {
               onClick={() => store.setActiveTerrain(t.id)}
               title={`${t.name}（绘制身份 ${t.id}）`}
             >
-              <TileThumb index={t.mapping[15] ?? 0} size={26} className="terrain-swatch" />
+              <TileThumb index={staticFrameIndex(t, 15)} size={26} className="terrain-swatch" />
               <span>
                 <span className="t-name" style={{ display: 'block' }}>{t.name}</span>
                 <span className="t-id">{t.id}</span>
@@ -155,39 +159,71 @@ export function TerrainPanel() {
                 : DIRECTIONS.filter((d) => selectedMask & d.bit)
                     .map((d) => `${d.label}=${d.bit}`)
                     .join(' + ')}{' '}
-              → 图集索引 #{currentIndex}
+              → {activeClip ? `动画片段「${activeClip.id}」周期 ${clipDuration(activeClip)} 拍` : `图集索引 #${currentIndex}`}
             </div>
-            <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 5 }}>
-              <label style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>索引直改</label>
-              <input
-                type="number"
-                className="num-input"
-                style={{ width: 70, padding: '3px 6px' }}
-                min={0}
-                max={totalTiles - 1}
-                value={currentIndex}
-                onChange={(e) => {
-                  const v = Number(e.target.value);
-                  if (Number.isInteger(v) && v >= 0 && v < totalTiles) {
-                    store.setMappingEntry(activeTerrain.id, selectedMask, v);
-                  }
-                }}
-              />
-            </div>
+            {activeClip ? (
+              <div className="clip-editor">
+                <div className="clip-row clip-head">
+                  <span>帧#</span><span>图集索引</span><span>拍数</span>
+                </div>
+                {clipFrameList(activeClip).map((f, i) => (
+                  <div className="clip-row" key={i}>
+                    <span>帧 {i}</span>
+                    <span className="mono">#{f.frame}</span>
+                    <input
+                      type="number"
+                      className="num-input beats-input"
+                      min={1}
+                      value={f.beats}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isInteger(v) && v >= 1) {
+                          store.setClipFrameBeats(activeTerrain.id, selectedMask, i, v);
+                        }
+                      }}
+                    />
+                  </div>
+                ))}
+                <button className="btn tiny" onClick={() => store.removeMappingClip(activeTerrain.id, selectedMask)}>
+                  删除片段（改回静态首帧 #{currentIndex}）
+                </button>
+              </div>
+            ) : (
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 5 }}>
+                <label style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>索引直改</label>
+                <input
+                  type="number"
+                  className="num-input"
+                  style={{ width: 70, padding: '3px 6px' }}
+                  min={0}
+                  max={totalTiles - 1}
+                  value={currentIndex}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    if (Number.isInteger(v) && v >= 0 && v < totalTiles) {
+                      store.setMappingEntry(activeTerrain.id, selectedMask, v);
+                    }
+                  }}
+                />
+              </div>
+            )}
           </div>
         </div>
 
         <div className="mask-grid" title="16 个掩码槽：上=1 右=2 下=4 左=8，求和决定贴片">
           {Array.from({ length: 16 }, (_, mask) => {
-            const idx = activeTerrain.mapping[mask] ?? 0;
+            const e = activeTerrain.mapping[mask];
+            const idx = staticFrameIndex(activeTerrain, mask);
+            const animated = typeof e !== 'number';
             return (
               <button
                 key={mask}
-                className={`mask-slot ${mask === selectedMask ? 'selected' : ''}`}
+                className={`mask-slot ${mask === selectedMask ? 'selected' : ''} ${animated ? 'animated' : ''}`}
                 onClick={() => setSelectedMask(mask)}
-                title={`掩码 ${mask}（${maskShort(mask)}）→ 图集 #${idx}`}
+                title={`掩码 ${mask}（${maskShort(mask)}）→ ${animated ? `动画片段 #${idx}…` : `图集 #${idx}`}`}
               >
                 <TileThumb index={idx} size={72} fill className="slot-tile" />
+                {animated && <span className="slot-anim">▶</span>}
                 <span className="slot-idx">#{idx}</span>
                 <span className="slot-mask">{mask}</span>
               </button>

@@ -2,9 +2,10 @@
 // 同一份场景被两处执行：`npm test`（node:test + tsx）与应用内“自检”面板，
 // 保证验证的是同一套规则，而不是各写各的断言。
 
-import type { AtlasInfo, ProjectData, TerrainDef } from './types';
+import type { AnimClip, AtlasInfo, ProjectData, TerrainDef } from './types';
 import { screenToCell, floorCell, chunkCoord, affectedChunkKeys, cellChunkKey } from './coords';
-import { computeMask, atlasIndexFor, identityMapping } from './masks';
+import { computeMask, atlasIndexFor, identityMapping, mappingEntryFor } from './masks';
+import { resolveFrame, frameInterval, planAnimSchedule, nextTickAtOrAfter, frameAt, clipDuration } from './anim';
 import { SceneModel } from './model';
 import { HistoryStack, StrokeTransaction } from './history';
 import { ChunkIndex } from './chunkIndex';
@@ -318,7 +319,20 @@ const SCENARIOS: Array<{ id: string; name: string; run: Scenario }> = [
           { id: 'grass', name: '青草地', color: '#5ea84e', mapping: Array.from({ length: 16 }, (_, m) => m) },
           { id: 'dirt', name: '泥土路', color: '#b0824f', mapping: Array.from({ length: 16 }, (_, m) => 16 + m) },
           { id: 'stone', name: '石板路', color: '#9aa3ad', mapping: Array.from({ length: 16 }, (_, m) => 32 + m) },
-          { id: 'water', name: '河水', color: '#3f7fb9', mapping: Array.from({ length: 16 }, (_, m) => 48 + m) },
+          { id: 'water', name: '河水动画', color: '#3f7fb9', mapping: Array.from({ length: 16 }, (_, m) => 48 + m) },
+          {
+            id: 'torch',
+            name: '火把动画',
+            color: '#f5a623',
+            mapping: Array.from({ length: 16 }, () => ({
+              kind: 'clips' as const,
+              id: 'torch',
+              clips: [
+                { frame: 96, beats: 1 },
+                { frame: 112, beats: 1 },
+              ],
+            })),
+          },
         ],
       };
       const project = createDemoProject(bundle);
@@ -348,15 +362,209 @@ const SCENARIOS: Array<{ id: string; name: string; run: Scenario }> = [
         if (!index.isDirty(k)) throw new Error(`边界邻块 ${k} 未标脏，旧块可能盖回新接头`);
       }
       // 演示工程整体结构断言。
-      if (project.terrains.length !== 4) throw new Error('应有 4 种地形');
+      if (project.terrains.length !== 5) throw new Error('应有 5 种地形（含火把动画）');
       for (const t of project.terrains) {
-        if (t.mapping.length !== 16 || t.mapping.some((i) => i < 0 || i >= 64)) {
-          throw new Error(`地形 ${t.id} 的 16 项映射不完整或越界`);
+        if (t.mapping.length !== 16) {
+          throw new Error(`地形 ${t.id} 的 16 项映射不完整`);
+        }
+        for (const entry of t.mapping) {
+          const indices = typeof entry === 'number'
+            ? [entry]
+            : (entry.kind === 'clips' ? entry.clips : entry.frames).map((f) => f.frame);
+          for (const i of indices) {
+            if (i < 0 || i >= 128) throw new Error(`地形 ${t.id} 的映射索引越界: ${i}`);
+          }
         }
       }
       const cross = model.requireLayer('layer-crosscheck');
       if (cross.visible) throw new Error('跨层验证层应默认隐藏');
       return '擦除 (0,16) 后邻格掩码 10→8/2，跨块脏键齐备；演示工程 4×16 映射完整';
+    },
+  },
+  {
+    id: 'anim-formula',
+    name: '动画求帧公式：非负取余 + 左闭右开区间（A两拍/B一拍）',
+    run: () => {
+      // 片段 A(2拍) + B(1拍)：周期 3；偏移 0 时 t=0,1→A，t=2→B，t=3→A。
+      const clip: AnimClip = {
+        kind: 'clips',
+        id: 'AB',
+        clips: [
+          { frame: 10, beats: 2 },
+          { frame: 20, beats: 1 },
+        ],
+      };
+      const seq = [0, 1, 2, 3, 4, 5].map((t) => resolveFrame(clip, t, 0).frame);
+      if (seq.join(',') !== '10,10,20,10,10,20') throw new Error(`AB 序列错误: ${seq.join(',')}`);
+      // 偏移不变，换片段（不同掩码）后按新周期求；相位仍为同一整数。
+      const clip2: AnimClip = {
+        kind: 'clips',
+        id: 'C',
+        clips: [
+          { frame: 30, beats: 1 },
+          { frame: 40, beats: 1 },
+          { frame: 50, beats: 1 },
+          { frame: 60, beats: 1 },
+        ],
+      };
+      if (resolveFrame(clip2, 5, 0).frame !== 40) throw new Error('片段 C 在 t=5 应为 40');
+      // 非负取余：负拍/负相位结果仍在 [0,duration)。
+      const neg = resolveFrame(clip, -1, 0).frame; // total=-1 -> mod 3 = 2 -> B
+      if (neg !== 20) throw new Error(`t=-1 应取 B(20)，实际 ${neg}`);
+      const negPhase = resolveFrame(clip, 0, -4).frame; // total=-4 -> mod 3 = 2 -> B
+      if (negPhase !== 20) throw new Error(`φ=-4,t=0 应取 B(20)，实际 ${negPhase}`);
+      // 负相位 + 不同周期：片段 C 周期 4，t=0、φ=-5 -> mod 4 = 3 -> 第 3 帧 60。
+      if (resolveFrame(clip2, 0, -5).frame !== 60) throw new Error('片段 C 负相位取余错误');
+      // 左闭右开边界：A 占 [0,2)，t=1 仍 A，t=2 起 B。
+      const b0 = frameInterval(clip, 0);
+      const b1 = frameInterval(clip, 1);
+      const b2 = frameInterval(clip, 2);
+      if (!(b0.index === 0 && b1.index === 0 && b2.index === 1)) throw new Error('左闭右开边界错误');
+      if (b2.start !== 2 || b2.end !== 3) throw new Error('区间应为 [2,3)');
+      return `AB: 10,10,20,10,10,20；负拍/负相位非负取余正确；区间 [0,2)/[2,3)`;
+    },
+  },
+  {
+    id: 'anim-scheduler',
+    name: '分相位调度：长帧水面少检查、短帧火把多换帧，只在下一事件重扫',
+    run: () => {
+      // 水面：每帧 4 拍（慢）；火把：每帧 1 拍（快）。同处 t=0。
+      const water: AnimClip = { kind: 'clips', id: 'water', clips: [
+        { frame: 1, beats: 4 }, { frame: 2, beats: 4 }, { frame: 3, beats: 4 },
+      ] };
+      const torch: AnimClip = { kind: 'clips', id: 'torch', clips: [
+        { frame: 9, beats: 1 }, { frame: 10, beats: 1 },
+      ] };
+      // 1 个水格（φ=0）+ 5 个火把格（相位 0..4 各不同）。
+      const instances = [
+        { layerId: 'L', x: 0, y: 0, terrainId: 'water', clip: water, phase: 0, frame: 1 },
+        ...Array.from({ length: 5 }, (_, i) => ({
+          layerId: 'L', x: i + 1, y: 0, terrainId: 'torch', clip: torch, phase: i, frame: 9,
+        })),
+      ];
+      const plan = planAnimSchedule(instances, 0);
+      // 分组：water::0 + torch::0..4 = 6 组（相位不同各成一组）。
+      if (plan.groups.length !== 6) throw new Error(`分组数应为 6，实际 ${plan.groups.length}`);
+      // 水面下一次换帧是 t=4；火把相位 0 下一次是 t=1。
+      const waterG = plan.groups.find((g) => g.clipId === 'water')!;
+      if (waterG.nextTick !== 4) throw new Error(`水面下次换帧应为 4，实际 ${waterG.nextTick}`);
+      const torch0 = plan.groups.find((g) => g.clipId === 'torch' && g.phase === 0)!;
+      if (torch0.nextTick !== 1) throw new Error('火把 φ=0 下次换帧应为 1');
+      // 跳到 t=1：水面仍为帧 1（未换），火把换帧。
+      const waterAt1 = resolveFrame(water, 1, 0).frame;
+      if (waterAt1 !== 1) throw new Error('水面在 t=1 不应换帧');
+      const torchAt1 = resolveFrame(torch, 1, 0).frame;
+      if (torchAt1 !== 10) throw new Error('火把在 t=1 应换帧到 10');
+      // 远跳到 t=1_000_000：直接按公式重算，不补跑过期事件。
+      const far = resolveFrame(water, 1_000_000, 0).frame;
+      // 1_000_000 mod 12 = 4 -> 第 1 帧（4..8）-> 帧 2。
+      if (far !== 2) throw new Error(`远跳水面帧错误: ${far}`);
+      const next = nextTickAtOrAfter(water, 1_000_000, 0);
+      // 1e6 mod 12 = 4，下一帧边界在 8 -> 1000004。
+      if (next !== 1_000_004) throw new Error(`水面远跳下次换帧应为 1000004，实际 ${next}`);
+      // 跳过远拍不补跑：从 nextTick 直接跳到 1e6 也能一次算出。
+      const skipTo = frameAt(water, 1_000_000 - 1, 0).frame;
+      if (skipTo !== 1) throw new Error('远跳前一拍应为帧 1');
+      return `6 个(片段,相位)组；水面 t=4 才换帧、火把 t=1 换帧；远跳 t=1e6 直接得帧 2、下次换帧 1000004`;
+    },
+  },
+  {
+    id: 'anim-phase-stable-across-clip',
+    name: '邻接变化换片段后相位不变、按新周期求帧（不沿用旧帧下标）',
+    run: () => {
+      // 两片段周期不同；同一相位 φ=1、同一拍 t=4。
+      const a: AnimClip = { kind: 'clips', id: 'a', clips: [{ frame: 1, beats: 2 }, { frame: 2, beats: 1 }] };
+      const b: AnimClip = {
+        kind: 'clips', id: 'b',
+        clips: [{ frame: 3, beats: 1 }, { frame: 4, beats: 1 }, { frame: 5, beats: 1 }, { frame: 6, beats: 1 }],
+      };
+      const fa = resolveFrame(a, 4, 1).frame;
+      const fb = resolveFrame(b, 4, 1).frame;
+      // a: 4+1=5 mod3=2 -> 帧 2；b: 5 mod4=1 -> 帧 4。
+      if (fa !== 2) throw new Error(`a 片段应为 2，实际 ${fa}`);
+      if (fb !== 4) throw new Error(`b 片段应为 4，实际 ${fb}`);
+      return `φ=1 时 a(t=4)=2、b(t=4)=4：相位不变、按各自周期重求，不沿用旧帧下标`;
+    },
+  },
+  {
+    id: 'anim-demo-integrity',
+    name: '演示工程：大片同相水面 + 少量火把；连接关系不受动画影响；相位含负值',
+    run: () => {
+      const torchClip: AnimClip = { kind: 'clips', id: 'torch', clips: [{ frame: 96, beats: 1 }, { frame: 112, beats: 1 }] };
+      const bundle = {
+        canvas: null as unknown as HTMLCanvasElement,
+        info: { name: 'fictional-terrain-atlas.png', cols: 16, rows: 8, tileSize: 32, dataUrl: 'data:image/png;base64,AAAA' },
+        terrains: [
+          { id: 'grass', name: '青草地', color: '#5ea84e', mapping: Array.from({ length: 16 }, (_, m) => m) },
+          { id: 'dirt', name: '泥土路', color: '#b0824f', mapping: Array.from({ length: 16 }, (_, m) => 16 + m) },
+          { id: 'stone', name: '石板路', color: '#9aa3ad', mapping: Array.from({ length: 16 }, (_, m) => 32 + m) },
+          { id: 'water', name: '河水动画', color: '#3f7fb9', mapping: Array.from({ length: 16 }, (_, m): AnimClip => ({
+            kind: 'clips', id: `water#${m}`, clips: [
+              { frame: 48 + m, beats: 4 }, { frame: 64 + m, beats: 4 }, { frame: 80 + m, beats: 4 },
+            ],
+          })) },
+          { id: 'torch', name: '火把动画', color: '#f5a623', mapping: Array.from({ length: 16 }, () => torchClip) },
+        ],
+      } as unknown as Parameters<typeof createDemoProject>[0];
+      const project = createDemoProject(bundle);
+      const model = new SceneModel(project);
+      const water = model.requireLayer('layer-water-pond');
+      const torch = model.requireLayer('layer-torch');
+
+      // 水面格数与火把格数：大片 vs 少量。
+      const waterCount = Object.keys(water.cells).length;
+      const torchCount = Object.keys(torch.cells).length;
+      if (!(waterCount >= 5 * torchCount)) throw new Error(`水面应远多于火把：water=${waterCount}, torch=${torchCount}`);
+
+      // 动画更新不改变连接关系：掩码只由邻格身份决定，与时间/帧无关。
+      const someKey = Object.keys(water.cells)[0];
+      const [wx, wy] = someKey.split(',').map(Number);
+      const maskBase = computeMask(water, wx, wy, 'water');
+      const maskAgain = computeMask(water, wx, wy, 'water');
+      if (maskBase !== maskAgain) throw new Error('掩码不应随时间变化');
+
+      // 相位含负值；火把相位各异。
+      const phases = Object.values(water.phases ?? {});
+      if (!phases.some((p) => p < 0)) throw new Error('水面相位应包含负值');
+      const torchPhases = new Set(Object.values(torch.phases ?? {}));
+      if (torchPhases.size < 3) throw new Error('火把相位应各异');
+
+      // 道路静态（无动画）；水面周期 12 拍、火把周期 2 拍。
+      const roadEntry = mappingEntryFor(model.getTerrain('dirt')!, 0);
+      if (typeof roadEntry !== 'number') throw new Error('道路应为静态映射，不参与动画');
+      const wEntry = mappingEntryFor(model.getTerrain('water')!, 0);
+      if (typeof wEntry === 'number' || clipDuration(wEntry) !== 12) throw new Error('水面周期应为 12 拍');
+      const tEntry = mappingEntryFor(model.getTerrain('torch')!, 0);
+      if (typeof tEntry === 'number' || clipDuration(tEntry) !== 2) throw new Error('火把周期应为 2 拍');
+      return `水 ${waterCount} 格(慢·12拍) vs 火把 ${torchCount} 格(快·2拍)；相位含负值；掩码与时间无关`;
+    },
+  },
+  {
+    id: 'anim-serialize-roundtrip',
+    name: 'JSON 保存片段/相位/时间位置，恢复后重建调度（不存回调/帧下标）',
+    run: () => {
+      const data = makeFixture();
+      data.formatVersion = 2;
+      data.timeTick = 37;
+      data.timePlaying = false;
+      const clip: AnimClip = { kind: 'clips', id: 'w', clips: [{ frame: 0, beats: 3 }, { frame: 1, beats: 2 }] };
+      data.terrains[0].mapping[6] = clip;
+      data.layers[0].phases = { '-1,-2': -5, '0,0': 7 };
+      data.layers[0].cells = { '-1,-2': 'road', '0,0': 'road' };
+      const text = serializeProject(data);
+      if (/"mask"\s*:/.test(text) || /atlasIndex/.test(text)) throw new Error('JSON 不得混入派生接头索引');
+      const parsed = parseProjectFile(text);
+      if (parsed.timeTick !== 37 || parsed.timePlaying !== false) throw new Error('时间位置未往返');
+      if (parsed.layers[0].phases?.['-1,-2'] !== -5 || parsed.layers[0].phases?.['0,0'] !== 7) {
+        throw new Error('相位偏移未往返');
+      }
+      const pe = parsed.terrains[0].mapping[6];
+      if (typeof pe === 'number' || clipDuration(pe) !== 5) throw new Error('动画片段未往返');
+      // 恢复后按保存的拍号与片段重新求帧，而不是沿用旧回调/旧帧下标。
+      const ref = resolveFrame(pe, parsed.timeTick!, parsed.layers[0].phases!['0,0']).frame;
+      // t=37 + φ7 = 44; 44 mod5 = 4 -> 第 1 帧（3..5）-> 帧 index 1 = frame 1。
+      if (ref !== 1) throw new Error(`恢复并重求帧错误: ${ref}`);
+      return `timeTick=37/暂停、相位 -5/7、片段周期 5 全部往返；按保存拍号重求得帧 1`;
     },
   },
 ];

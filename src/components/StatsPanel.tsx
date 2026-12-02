@@ -85,13 +85,35 @@ export function StatsPanel() {
             <div className="stat-label">直绘可见格/帧</div>
             <div className="stat-value">{s.mode === 'direct' ? s.frameVisibleCells : '—'}</div>
           </div>
+          <div className="stat-card accent">
+            <div className="stat-label">动画拍 t</div>
+            <div className="stat-value">{s.animTick}</div>
+          </div>
+          <div className="stat-card">
+            <div className="stat-label">检查动画实例</div>
+            <div className="stat-value">{s.animInstancesChecked}</div>
+          </div>
+          <div className="stat-card good">
+            <div className="stat-label">实际换帧</div>
+            <div className="stat-value">{s.animFramesChanged}</div>
+          </div>
+          <div className="stat-card">
+            <div className="stat-label">保留调度组</div>
+            <div className="stat-value">{s.animGroupsRetained}</div>
+          </div>
+          <div className="stat-card warn">
+            <div className="stat-label">换帧重建块</div>
+            <div className="stat-value">{s.animChunksRebuilt}</div>
+          </div>
         </div>
 
         <p className="stats-note">
           分块模式：编辑只重建「变化格+四邻」所在的 16×16 块（跨块边界会连带邻块），
           反复平移时所有可见块直接 drawImage 复用，计入「保留像素」；
           切到「逐格直绘」后平移会每帧重画全部可见贴片，可对比「累计贴片绘制」增长。
-          接头正确性始终由同一套掩码计算保证，不以计数好看为代价。
+          动画只在「拍号变化」或「块重新进入视口」时扫描可见块的动画格签名；
+          只有真正换帧的块才重建（先 clearRect，旧动画像素不会叠在新帧上）。
+          检查实例只计被调度组内的动画格，长时间不变的水面不产生工作。
         </p>
       </div>
     </section>

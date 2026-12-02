@@ -46,20 +46,19 @@ export function ExportDialog() {
   const tilePx = (store.atlas?.info.tileSize ?? 32) * scale;
 
   // 区域预览：与导出走同一个 renderRegion（同源同参数），隐藏图层不绘制。
-  // 只在矩形/倍率变化时重绘；不订阅 store.version（统计 tick 会高频 emit，
-  // 否则预览会反复重绘，且 effect 开头的 setVerify(null) 会清掉核对结果）。
+  // 动画按当前全局拍 t 求帧；暂停时可拖跳到指定拍预览。
   useEffect(() => {
     const canvas = previewRef.current;
     if (!canvas || !store.model || !store.atlas || !rectValid) return;
     try {
-      renderRegion(canvas, store.model.data, store.atlas, rect, scale, true);
+      renderRegion(canvas, store.model.data, store.atlas, rect, scale, true, store.tick);
     } catch (e) {
       // 预览失败时保留旧画面并提示。
       console.error(e);
     }
     setVerify(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rect.x, rect.y, rect.w, rect.h, scale]);
+  }, [rect.x, rect.y, rect.w, rect.h, scale, store.tick]);
 
   const setField = (k: keyof RegionRect, raw: string) => {
     const v = Number(raw);
@@ -86,9 +85,9 @@ export function ExportDialog() {
     setBusy(true);
     try {
       const off = document.createElement('canvas');
-      const result = renderRegion(off, store.model.data, store.atlas, rect, scale, true);
+      const result = renderRegion(off, store.model.data, store.atlas, rect, scale, true, store.tick);
       const blob = await canvasToPngBlob(off);
-      const filename = `scene_x${rect.x}_y${rect.y}_${rect.w}x${rect.h}_${scale}x.png`;
+      const filename = `scene_t${store.tick}_x${rect.x}_y${rect.y}_${rect.w}x${rect.h}_${scale}x.png`;
       downloadBlob(blob, filename);
 
       // 回读实际导出的 PNG 文件，与对话框预览逐格比对。
@@ -100,7 +99,7 @@ export function ExportDialog() {
       } else {
         // 尺寸不一致时（理论上不会），用导出画布自身再渲染一次对照。
         const re = document.createElement('canvas');
-        renderRegion(re, store.model.data, store.atlas, rect, scale, true);
+        renderRegion(re, store.model.data, store.atlas, rect, scale, true, store.tick);
         compare = compareCanvasesCellByCell(re, pngCanvas, rect, result.tilePx);
       }
       setVerify({ ok: compare.identical, result: compare, pngBytes: blob.size });

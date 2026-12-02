@@ -16,6 +16,40 @@ export function HelpDialog() {
           <li>「保存」写入 IndexedDB（图集随工程保存）；「导出JSON」得到可再导入的工程文件；「导出PNG」按指定格矩形导出并逐格核对。</li>
         </ol>
 
+        <h3>动画贴片（本题新增）</h3>
+        <p>
+          基础地形映射的每一项都可扩展为**静态图或动画片段**：每段列出若干图集帧及各自的
+          **正整数持续拍数**，每格还有**整数相位偏移 φ**。求帧严格按公式：
+          <code> p = 非负余数(t + φ, 总时长)</code>，按左闭右开的累计区间
+          <code> [0,b0)、[b0,b0+b1)…</code> 选帧。全局整数拍 <code>t</code> 只由时钟推进，
+          <strong>暂停、拖跳、重开、进入视口都按同一公式求值，绝不按绘制次数推进</strong>。
+        </p>
+        <div className="verify-step">
+          <strong>① 大片慢水 + 少量快火把：</strong>演示工程里河水塘每格 3 帧、每帧 4 拍（周期 12 拍，缓慢起伏），
+          火把每帧 1 拍（周期 2 拍，快速闪动），两者共用同一个 <code>t</code>。左下 HUD 显示当前拍，
+          点 <code>⏸/▶</code> 暂停/播放，<code>◀|</code>/<code>|▶</code> 单拍前后（或键盘 <code>P</code>/<code>,</code>/<code>.</code>）。
+        </div>
+        <div className="verify-step">
+          <strong>② 镜头移走再回来：</strong>平移到别处再平移回来，水面不会从第一帧重来——
+          它按当前 <code>t</code> 直接求值；长时间不变的位置不会产生逐帧扫描工作（搬出视口的块重新进入时才补扫描）。
+        </div>
+        <div className="verify-step">
+          <strong>③ 检查器看区间解释：</strong>用「检查」点一个水格，右侧显示片段、相位 φ、
+          各帧 <code>[start,end)</code> 累计区间，以及 <code>(t+φ) mod 周期</code> 落在哪一段 → 帧号 → 图集索引。
+        </div>
+        <div className="verify-step">
+          <strong>④ 拖跳与远拍：</strong>在「动画」面板把「跳到拍」改成一个很大的整数（如 123456）点「拖跳到该拍」，
+          水面/火把按公式一步求出该拍的帧，不补跑中间过期事件；再回到小拍数值正确。
+        </div>
+        <div className="verify-step">
+          <strong>⑤ 邻接变化换片段：</strong>擦掉水塘边缘一格，旁边水格的掩码变化、可能换到另一个映射片段，
+          但该格相位 φ 不变，按新片段周期重新求帧；连接关系（掩码）与动画互不影响。
+        </div>
+        <div className="verify-step">
+          <strong>⑥ 有限区间录制：</strong>「动画」→「录制 PNG 序列」，填格矩形、倍率、起始拍、拍数，
+          逐拍导出 PNG + 拍号清单 <code>manifest.json</code>；每帧会与「同拍预览」逐格像素哈希核对并报告通过数。
+        </div>
+
         <h3>接头规则（题目硬性约定）</h3>
         <p>
           每个单元只保存<strong>地形身份</strong>。同一图层内，上方同类=1、右=2、下=4、左=8，
@@ -62,10 +96,12 @@ export function HelpDialog() {
 
         <h3>自动化验证</h3>
         <p>
-          工程内 <code>npm test</code> 使用 Node 22 + tsx 运行 12 组核心场景与附加断言
+          工程内 <code>npm test</code> 使用 Node 22 + tsx 运行 17 组核心场景与附加断言
           （负坐标、位权掩码、异质/跨层不接、批量集合、整笔划撤销重做、跨块脏键、
-          引用块失效、换映射派生、JSON 往返与非法文件拒绝、内存存储、演示工程边界擦除）。
-          应用内「自检」面板额外执行真实 Canvas 导出逐格核对、分块缓存像素级陈旧性检查与 IndexedDB 往返。
+          引用块失效、换映射派生、JSON 往返与非法文件拒绝、内存存储、演示工程边界擦除，
+          以及动画求帧公式/分相位调度/换片段相位不变/片段往返）。
+          应用内「自检」面板在此外再执行真实 Canvas 导出逐格核对、分块缓存像素级陈旧性检查、
+          动画分块旧像素清除检查与 IndexedDB 往返。
           构建验证：<code>npm run build</code>（tsc 严格类型检查 + Vite 打包）。
         </p>
       </div>

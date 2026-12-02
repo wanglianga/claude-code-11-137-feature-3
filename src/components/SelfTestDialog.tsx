@@ -55,7 +55,7 @@ export function SelfTestDialog() {
         <span className="proj-tag">核心规则 {core ? `${core.filter((r) => r.ok).length}/${core.length}` : '…'}</span>
         <span className="proj-tag">浏览器检查 {browser ? `${browser.filter((r) => r.ok).length}/${browser.length}` : '…'}</span>
         <span className="selftest-progress">
-          覆盖：负坐标落格 · 位权掩码 · 跨层不接 · 批量集合 · 整笔划撤销 · 跨块脏失效 · 换映射 · JSON 往返 · 导出逐格核对 · 旧块陈旧性 · IDB
+          覆盖：负坐标落格 · 位权掩码 · 跨层不接 · 批量集合 · 整笔划撤销 · 跨块脏失效 · 换映射 · JSON 往返 · 导出逐格核对 · 旧块陈旧性 · 动画公式/调度 · 动画旧像素清除 · IDB
         </span>
       </div>
 

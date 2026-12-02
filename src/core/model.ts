@@ -4,6 +4,7 @@
 import type {
   CellChange,
   LayerData,
+  MappingEntry,
   ProjectData,
   RegionRect,
   TerrainDef,
@@ -90,16 +91,40 @@ export class SceneModel {
     return changes;
   }
 
-  /** 按变更记录反向应用（撤销）或正向重放（重做）。 */
+  /** 删除若干格（撤销到空格）。 */
   applyChanges(changes: ReadonlyArray<CellChange>, direction: 'undo' | 'redo'): void {
     for (const ch of changes) {
       const layer = this.requireLayer(ch.layerId);
       const value = direction === 'undo' ? ch.before : ch.after;
       const key = cellKey(ch.x, ch.y);
-      if (value === null) delete layer.cells[key];
-      else layer.cells[key] = value;
+      if (value === null) {
+        delete layer.cells[key];
+        if (layer.phases) delete layer.phases[key];
+      } else {
+        layer.cells[key] = value;
+      }
     }
     if (changes.length > 0) this.data.updatedAt = nowIso();
+  }
+
+  /** 读取某格整数相位偏移（缺省 0）。 */
+  getPhase(layerId: string, x: number, y: number): number {
+    const ph = this.requireLayer(layerId).phases?.[cellKey(x, y)];
+    return typeof ph === 'number' && Number.isSafeInteger(ph) ? ph : 0;
+  }
+
+  /** 设置某格整数相位偏移；设为 0 时删除该键（保持数据精简）。 */
+  setPhase(layerId: string, x: number, y: number, phase: number): void {
+    const layer = this.requireLayer(layerId);
+    if (!Number.isSafeInteger(phase)) throw new Error(`相位偏移必须是整数: ${String(phase)}`);
+    const key = cellKey(x, y);
+    if (phase === 0) {
+      if (layer.phases) delete layer.phases[key];
+    } else {
+      if (!layer.phases) layer.phases = {};
+      layer.phases[key] = phase;
+    }
+    this.data.updatedAt = nowIso();
   }
 
   // ---- 图层结构操作 ----
@@ -137,6 +162,7 @@ export class SceneModel {
       id: uid('layer'),
       name: `${src.name} 副本`,
       cells: { ...src.cells },
+      ...(src.phases ? { phases: { ...src.phases } } : {}),
     };
     const i = this.data.layers.indexOf(src);
     this.data.layers.splice(i + 1, 0, copy);
@@ -151,13 +177,40 @@ export class SceneModel {
     this.data.updatedAt = nowIso();
   }
 
-  /** 修改某个掩码位对应的图集索引；返回是否命中。 */
+  /** 修改某个掩码位对应的图集索引（静态项）；返回是否命中。 */
   setMappingEntry(terrainId: string, mask: number, atlasIndex: number): boolean {
     const t = this.getTerrain(terrainId);
     if (!t || mask < 0 || mask > 15) return false;
     t.mapping[mask] = atlasIndex;
     this.data.updatedAt = nowIso();
     return true;
+  }
+
+  /** 修改某个掩码位对应的映射项（索引或动画片段）；返回是否命中。 */
+  setMapping(terrainId: string, mask: number, entry: MappingEntry): boolean {
+    const t = this.getTerrain(terrainId);
+    if (!t || mask < 0 || mask > 15) return false;
+    t.mapping[mask] = entry;
+    this.data.updatedAt = nowIso();
+    return true;
+  }
+
+  // ---- 时间位置 ----
+
+  get timeTick(): number {
+    return this.data.timeTick ?? 0;
+  }
+
+  set timeTick(v: number) {
+    this.data.timeTick = Number.isSafeInteger(v) ? v : 0;
+  }
+
+  get timePlaying(): boolean {
+    return this.data.timePlaying ?? true;
+  }
+
+  set timePlaying(v: boolean) {
+    this.data.timePlaying = v;
   }
 
   /** 替换整个图集（元信息 + dataURL）。 */

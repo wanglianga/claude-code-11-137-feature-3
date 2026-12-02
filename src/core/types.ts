@@ -10,12 +10,47 @@ export type LayerId = string;
 /** 工具标识 */
 export type ToolId = 'brush' | 'rect' | 'erase' | 'pick' | 'inspect' | 'pan';
 
-/** 一种地形的完整 16 项映射：mapping[mask] = 图集行优先贴片索引。 */
+/** 动画片段中的一帧：图集索引 + 正整数持续拍数。 */
+export interface AnimClipFrame {
+  frame: number;
+  beats: number;
+}
+
+/** 动画片段：列图集帧及其持续拍数（"clips" 别名形态）。 */
+export interface AnimClipClips {
+  kind: 'clips';
+  id: string;
+  clips: AnimClipFrame[];
+}
+
+/** 动画片段："frames" 形态（与 clips 同义，便于外部/文档使用）。 */
+export interface AnimClipFrames {
+  kind: 'frames';
+  id: string;
+  frames: AnimClipFrame[];
+}
+
+/** 一个动画片段：两种等价形态之一。 */
+export type AnimClip = AnimClipClips | AnimClipFrames;
+
+/** 动画片段中的一帧：图集索引 + 正整数持续拍数。 */
+export interface AnimClipFrame {
+  frame: number;
+  beats: number;
+}
+
+/**
+ * 一个掩码槽对应的映射项：可直接是静态图集索引（number），
+ * 也可以是动画片段（AnimClip）。静态项不做动画求值。
+ */
+export type MappingEntry = number | AnimClip;
+
+/** 一种地形的完整 16 项映射：mapping[mask] = 静态图集索引或动画片段。 */
 export interface TerrainDef {
   id: TerrainId;
   name: string;
   /** 长度必须为 16；下标为邻接掩码和（上=1 右=2 下=4 左=8）。 */
-  mapping: number[];
+  mapping: MappingEntry[];
   /** UI 标识色（不参与渲染）。 */
   color: string;
 }
@@ -28,6 +63,8 @@ export interface LayerData {
   /** 0..1，合成到主画布时的 globalAlpha。 */
   opacity: number;
   cells: Record<string, TerrainId>;
+  /** 每格整数相位偏移（键同 cells）。缺省视为 0。 */
+  phases?: Record<string, number>;
 }
 
 /** 图集元信息 + 原始 PNG dataURL（图集随工程一起保存）。 */
@@ -45,7 +82,8 @@ export interface AtlasInfo {
 /** 可序列化的工程文件（IndexedDB 记录与 .tileproj.json 同构）。 */
 export interface ProjectData {
   format: 'ortho-tile-scene';
-  formatVersion: 1;
+  /** 1 = 旧版（映射全为静态索引）；2 = 支持动画片段/相位/时间位置。 */
+  formatVersion: 1 | 2;
   id: string;
   name: string;
   createdAt: string;
@@ -53,12 +91,37 @@ export interface ProjectData {
   atlas: AtlasInfo;
   terrains: TerrainDef[];
   layers: LayerData[];
+  /** 时间位置：暂停时保留的全局整数拍（默认 0）。 */
+  timeTick?: number;
+  /** 时间位置：动画是否处于播放状态（默认 true）。 */
+  timePlaying?: boolean;
 }
 
 export interface CellRef {
   layerId: LayerId;
   x: number;
   y: number;
+}
+
+/** 动画片段清单（导出录制时附带，便于核对拍号与片段定义）。 */
+export interface AnimationManifest {
+  msPerBeat: number;
+  tick: number;
+  playing: boolean;
+  terrains: Array<{
+    terrainId: string;
+    terrainName: string;
+    masks: Array<
+      | { mask: number; kind: 'static'; atlasIndex: number }
+      | {
+          mask: number;
+          kind: 'animated';
+          clipId: string;
+          duration: number;
+          frames: Array<{ frame: number; beats: number }>;
+        }
+    >;
+  }>;
 }
 
 /** 单个格的一次值变化；before/after 为 null 表示该格在该层不存在（空）。 */
@@ -101,6 +164,20 @@ export interface RenderStats {
   /** 累计重建块时重绘的块原生像素数。 */
   rebuiltPixelsTotal: number;
   fps: number;
+
+  // ---- 动画调度指标（分相位分组，只调度下次应换帧的组）----
+  /** 当前全局拍号。 */
+  animTick: number;
+  /** 本帧检查过的动画实例数（分组后只计被调度组内的实例）。 */
+  animInstancesChecked: number;
+  /** 本帧实际换帧并重绘的实例数。 */
+  animFramesChanged: number;
+  /** 当前保留的调度分组数（(片段, 相位) 组合）。 */
+  animGroupsRetained: number;
+  /** 本帧已到期需要检查的分组数。 */
+  animGroupsDue: number;
+  /** 最近一次因换帧而重建的块数。 */
+  animChunksRebuilt: number;
 }
 
 export function createEmptyStats(mode: 'chunks' | 'direct'): RenderStats {
@@ -117,5 +194,11 @@ export function createEmptyStats(mode: 'chunks' | 'direct'): RenderStats {
     retainedPixelsTotal: 0,
     rebuiltPixelsTotal: 0,
     fps: 0,
+    animTick: 0,
+    animInstancesChecked: 0,
+    animFramesChanged: 0,
+    animGroupsRetained: 0,
+    animGroupsDue: 0,
+    animChunksRebuilt: 0,
   };
 }

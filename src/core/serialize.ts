@@ -2,12 +2,21 @@
 // 编辑来源只有：图层格 -> 地形身份、地形的 16 项映射表、图集资源。
 // 绝不在格数据里保存“当前接头索引/掩码”——那些是渲染期派生值。
 
-import type { AtlasInfo, LayerData, ProjectData, TerrainDef } from './types';
+import type { AtlasInfo, LayerData, MappingEntry, ProjectData, TerrainDef } from './types';
 import { validateMapping } from './masks';
+import { validateAnimClip } from './anim';
 import { uid } from './model';
 
 export const PROJECT_FORMAT = 'ortho-tile-scene';
-export const PROJECT_FORMAT_VERSION = 1;
+export const PROJECT_FORMAT_VERSION = 2;
+
+/** 深拷贝一个映射项（动画片段内含数组，避免导出后仍引用模型对象）。 */
+function cloneMappingEntry(entry: MappingEntry): MappingEntry {
+  if (typeof entry === 'number') return entry;
+  return entry.kind === 'clips'
+    ? { kind: 'clips', id: entry.id, clips: entry.clips.map((f) => ({ ...f })) }
+    : { kind: 'frames', id: entry.id, frames: entry.frames.map((f) => ({ ...f })) };
+}
 
 /** 序列化为可下载 / 可导入的 .tileproj.json 文本。 */
 export function serializeProject(data: ProjectData): string {
@@ -19,12 +28,15 @@ export function serializeProject(data: ProjectData): string {
     name: data.name,
     createdAt: data.createdAt,
     updatedAt: data.updatedAt,
+    // 时间位置：保存的是全局拍与播放状态，恢复时据此重建调度（不保存任何回调/事件）。
+    timeTick: data.timeTick ?? 0,
+    timePlaying: data.timePlaying ?? true,
     atlas: { ...data.atlas },
     terrains: data.terrains.map((t) => ({
       id: t.id,
       name: t.name,
       color: t.color,
-      mapping: [...t.mapping],
+      mapping: t.mapping.map(cloneMappingEntry),
     })),
     layers: data.layers.map((l) => ({
       id: l.id,
@@ -32,6 +44,7 @@ export function serializeProject(data: ProjectData): string {
       visible: l.visible,
       opacity: l.opacity,
       cells: { ...l.cells },
+      ...(l.phases && Object.keys(l.phases).length > 0 ? { phases: { ...l.phases } } : {}),
     })),
   };
   return JSON.stringify(plain, null, 2);
@@ -60,7 +73,9 @@ export function parseProjectFile(text: string): ProjectData {
   if (raw.format !== PROJECT_FORMAT) {
     throw new Error(`不是本编辑器的工程文件（format=${String(raw.format)}）`);
   }
-  if (raw.formatVersion !== PROJECT_FORMAT_VERSION) {
+  // 兼容旧版 v1 文件：缺省 formatVersion 时按 1 处理；1/2 均接受，其余拒绝。
+  const rawVersion = raw.formatVersion === undefined ? 1 : raw.formatVersion;
+  if (rawVersion !== 1 && rawVersion !== PROJECT_FORMAT_VERSION) {
     throw new Error(`不支持的工程版本: ${String(raw.formatVersion)}`);
   }
 
@@ -95,20 +110,28 @@ export function parseProjectFile(text: string): ProjectData {
     if (terrainIds.has(id)) throw new Error(`地形 id 重复: ${id}`);
     terrainIds.add(id);
     if (!validateMapping(t.mapping)) {
-      throw new Error(`地形 ${id} 的 mapping 必须是长度 16 的非负整数数组`);
+      throw new Error(`地形 ${id} 的 mapping 必须是长度 16 的（索引或动画片段）数组`);
     }
-    for (const idx of t.mapping) {
-      if (idx >= atlasTileCount) {
-        throw new Error(
-          `地形 ${id} 的映射索引 ${idx} 超出图集范围（共 ${atlasTileCount} 格）；请修正映射或图集`,
-        );
+    const mapping: MappingEntry[] = [];
+    for (const entry of t.mapping) {
+      if (typeof entry === 'number') {
+        if (entry >= atlasTileCount) {
+          throw new Error(
+            `地形 ${id} 的映射索引 ${entry} 超出图集范围（共 ${atlasTileCount} 格）；请修正映射或图集`,
+          );
+        }
+        mapping.push(entry);
+      } else {
+        // 动画片段：逐帧校验图集索引与整拍数，并在整段范围内复核。
+        const clip = validateAnimClip(entry, atlasTileCount);
+        mapping.push(clip);
       }
     }
     terrains.push({
       id,
       name: typeof t.name === 'string' && t.name ? t.name : id,
       color: typeof t.color === 'string' ? t.color : '#888888',
-      mapping: [...t.mapping],
+      mapping,
     });
   }
 
@@ -143,12 +166,22 @@ export function parseProjectFile(text: string): ProjectData {
     const opacity = typeof l.opacity === 'number' && Number.isFinite(l.opacity)
       ? Math.min(1, Math.max(0, l.opacity))
       : 1;
+    // 每格整数相位偏移：只接受与格键对应、值为整数的项。
+    const phases: Record<string, number> = {};
+    if (isPlainObject(l.phases)) {
+      for (const [key, ph] of Object.entries(l.phases)) {
+        const m = /^(-?\d+),(-?\d+)$/.exec(key);
+        if (!m) continue;
+        if (typeof ph === 'number' && Number.isSafeInteger(ph)) phases[key] = ph;
+      }
+    }
     layers.push({
       id,
       name: typeof l.name === 'string' && l.name ? l.name : `图层 ${i + 1}`,
       visible: typeof l.visible === 'boolean' ? l.visible : true,
       opacity,
       cells,
+      ...(Object.keys(phases).length > 0 ? { phases } : {}),
     });
   }
 
@@ -159,6 +192,8 @@ export function parseProjectFile(text: string): ProjectData {
     name: typeof raw.name === 'string' && raw.name ? raw.name : '未命名场景',
     createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : new Date(0).toISOString(),
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date(0).toISOString(),
+    timeTick: typeof raw.timeTick === 'number' && Number.isSafeInteger(raw.timeTick) ? raw.timeTick : 0,
+    timePlaying: typeof raw.timePlaying === 'boolean' ? raw.timePlaying : true,
     atlas,
     terrains,
     layers,

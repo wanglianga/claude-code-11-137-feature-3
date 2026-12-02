@@ -183,6 +183,8 @@ export function CanvasStage() {
     const loop = (t: number) => {
       const { w, h, dpr } = size;
       if (w > 0 && h > 0) {
+        // 由墙钟推进全局整数拍（暂停时不推进）；渲染始终按 tick 求帧，不按绘制次数推进。
+        store.advanceClock(t);
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx.imageSmoothingEnabled = false;
         drawBackdrop();
@@ -232,6 +234,15 @@ export function CanvasStage() {
         </span>
         <span className="hud-chip">缩放 {Math.round(store.view.scale)}px/格</span>
         <span className="hud-chip">{store.renderMode === 'chunks' ? '分块缓存' : '逐格直绘'}</span>
+        <span className="hud-chip anim" title="全局整数拍 t（动画按 t+相位 求帧）">
+          拍 t={store.tick}{store.playing ? '' : ' · 已暂停'}
+        </span>
+        <button className="hud-btn" title={store.playing ? '暂停 (P)' : '播放 (P)'} onClick={() => store.togglePlaying()}>
+          {store.playing ? '⏸' : '▶'}
+        </button>
+        <button className="hud-btn" title="后退一拍 (,) " onClick={() => store.stepTicks(-1)}>◀|</button>
+        <button className="hud-btn" title="前进一拍 (.)" onClick={() => store.stepTicks(1)}>|▶</button>
+        <button className="hud-btn" title="打开动画面板" onClick={() => store.setModal('animation')}>动画</button>
       </div>
       <div className="stage-badge">正交瓦片 · 16 掩码自动接头</div>
     </div>

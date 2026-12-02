@@ -11,6 +11,11 @@ export interface ChunkRecord {
   dirty: boolean;
   /** 最近一次重建时，该块内出现过的地形身份集合。 */
   refs: Set<string>;
+  /**
+   * 最近一次重建时，该块内每个动画格的求值结果签名 `${layerId}:${x},${y}:${frame}`，
+   * 键为格键。用于“只有真正换帧的块才重建”，长时间不变的水面不产生工作。
+   */
+  animFrames: Map<string, number>;
   /** 块画布原生像素边长（CHUNK_SIZE * atlas.tileSize）。 */
   pixelSize: number;
 }
@@ -27,7 +32,7 @@ export class ChunkIndex {
     for (const key of keys) {
       let rec = this.records.get(key);
       if (!rec) {
-        rec = { key, dirty: true, refs: new Set(), pixelSize: 0 };
+        rec = { key, dirty: true, refs: new Set(), animFrames: new Map(), pixelSize: 0 };
         this.records.set(key, rec);
       } else {
         rec.dirty = true;
@@ -63,15 +68,21 @@ export class ChunkIndex {
     }
   }
 
-  /** 渲染器在重建完成后回写引用与干净状态。 */
-  markRebuilt(key: string, refs: ReadonlySet<string> | Iterable<string>, pixelSize: number): void {
+  /** 渲染器在重建完成后回写引用、动画帧签名与干净状态。 */
+  markRebuilt(
+    key: string,
+    refs: ReadonlySet<string> | Iterable<string>,
+    pixelSize: number,
+    animFrames: ReadonlyMap<string, number> = new Map(),
+  ): void {
     let rec = this.records.get(key);
     if (!rec) {
-      rec = { key, dirty: false, refs: new Set(), pixelSize };
+      rec = { key, dirty: false, refs: new Set(), animFrames: new Map(), pixelSize };
       this.records.set(key, rec);
     }
     rec.dirty = false;
     rec.refs = new Set(refs);
+    rec.animFrames = new Map(animFrames);
     rec.pixelSize = pixelSize;
     this.chunkRebuildsTotal += 1;
     this.rebuiltPixelsTotal += pixelSize * pixelSize;

@@ -10,6 +10,8 @@ import { ExportDialog } from './components/ExportDialog';
 import { ProjectsDialog } from './components/ProjectsDialog';
 import { SelfTestDialog } from './components/SelfTestDialog';
 import { HelpDialog } from './components/HelpDialog';
+import { AnimationDialog } from './components/AnimationDialog';
+import { RecordDialog } from './components/RecordDialog';
 import { Icon } from './components/Icon';
 
 const TOOL_KEYS: Record<string, 'inspect' | 'brush' | 'rect' | 'erase' | 'pick' | 'pan'> = {
@@ -63,6 +65,19 @@ export function App() {
         return;
       }
       if (mod || e.altKey) return;
+      // 动画时钟：P 播放/暂停，, 后退一拍，. 前进一拍（均在暂停语义下步进）。
+      if (e.key.toLowerCase() === 'p') {
+        store.togglePlaying();
+        return;
+      }
+      if (e.key === ',') {
+        store.stepTicks(-1);
+        return;
+      }
+      if (e.key === '.') {
+        store.stepTicks(1);
+        return;
+      }
       const tool = TOOL_KEYS[e.key.toLowerCase()];
       if (tool) {
         store.setTool(tool);
@@ -116,6 +131,8 @@ export function App() {
       {store.modal === 'projects' && <ProjectsDialog />}
       {store.modal === 'selftest' && <SelfTestDialog />}
       {store.modal === 'help' && <HelpDialog />}
+      {store.modal === 'animation' && <AnimationDialog />}
+      {store.modal === 'record' && <RecordDialog />}
 
       <div className="toast-stack">
         {store.toast && (

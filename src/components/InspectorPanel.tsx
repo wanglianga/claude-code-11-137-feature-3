@@ -80,7 +80,7 @@ export function InspectorPanel() {
                   .map((d) => `${d.label}·${d.bit}`)
                   .join('、') || '无（孤立贴片）'}
               </span>
-              <span className="k">图集索引</span>
+              <span className="k">当前图集索引</span>
               <span className="v">
                 #{info.atlasIndex} / 共 {store.atlas ? store.atlas.info.cols * store.atlas.info.rows : '?'}
               </span>
@@ -91,11 +91,56 @@ export function InspectorPanel() {
               <span className="k">映射来源</span>
               <span className="v" style={{ color: 'var(--ok)' }}>
                 terrains[{info.terrainId}].mapping[{info.mask}]
+                {info.animated ? '（动画片段）' : ''}
               </span>
             </div>
-            <p className="atlas-hint" style={{ marginTop: 8 }}>
-              图集索引是按当前映射表实时派生的；工程 JSON 只保存地形身份与映射，不保存这个接头索引。
-            </p>
+
+            {info.animated ? (
+              <div className="anim-interpret">
+                <div className="ai-title">
+                  动画解释 · 拍 t = {store.tick} · 相位偏移 φ = {info.phase >= 0 ? `+${info.phase}` : info.phase}
+                </div>
+                <div className="ai-line">
+                  片段 <code>{info.clipId}</code>，总时长 <strong>{info.clipDuration}</strong> 拍；
+                  累计区间（左闭右开）：
+                </div>
+                <div className="ai-intervals">
+                  {info.frameBeats!.map((b, i) => {
+                    let start = 0;
+                    for (let k = 0; k < i; k++) start += info.frameBeats![k];
+                    const on = i === info.frameIndex;
+                    return (
+                      <span key={i} className={`ai-iv ${on ? 'on' : ''}`}>
+                        [{start},{start + b}) → #{info.frameList![i]} · {b}拍
+                      </span>
+                    );
+                  })}
+                </div>
+                <div className="ai-line" style={{ marginTop: 4, color: 'var(--ok)' }}>
+                  非负余数 (t+φ) mod {info.clipDuration} ={' '}
+                  {(((store.tick + info.phase) % info.clipDuration!) + info.clipDuration!) % info.clipDuration!}
+                  {' '}落在 [{info.frameStart},{info.frameEnd}) → 帧 {info.frameIndex} · 图集 #{info.atlasIndex}
+                </div>
+                <div className="ai-actions">
+                  <label>相位偏移 φ</label>
+                  <input
+                    type="number"
+                    className="num-input"
+                    value={info.phase}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      if (Number.isInteger(v)) store.setCellPhase(info.ref.layerId, info.ref.x, info.ref.y, v);
+                    }}
+                  />
+                  <button className="mini-btn" title="相位减 1" onClick={() => store.setCellPhase(info.ref.layerId, info.ref.x, info.ref.y, info.phase - 1)}>−</button>
+                  <button className="mini-btn" title="相位加 1" onClick={() => store.setCellPhase(info.ref.layerId, info.ref.x, info.ref.y, info.phase + 1)}>+</button>
+                </div>
+              </div>
+            ) : (
+              <p className="atlas-hint" style={{ marginTop: 8 }}>
+                图集索引是按当前映射表实时派生的；工程 JSON 只保存地形身份与映射，不保存这个接头索引。
+              </p>
+            )}
           </>
         )}
       </div>

@@ -4,7 +4,7 @@
 // 空格（该格无地形）或相邻格是“不同地形身份”都不产生连接位。
 // 跨图层永远不参与：computeMask 只接收单个 LayerData。
 
-import type { LayerData, TerrainDef } from './types';
+import type { AnimClip, LayerData, MappingEntry, TerrainDef } from './types';
 import { cellKey } from './coords';
 
 export const BIT_UP = 1;
@@ -78,26 +78,61 @@ export function describeMask(mask: number): string {
 }
 
 /**
- * 取某地形在给定掩码下应使用的真实图集索引。
+ * 取某地形在给定掩码下应使用的映射项（静态图集索引或动画片段）。
  * 映射是编辑来源的一部分；掩码只是派生下标。
  */
-export function atlasIndexFor(terrain: TerrainDef, mask: number): number {
+export function mappingEntryFor(terrain: TerrainDef, mask: number): MappingEntry {
   if (!Number.isInteger(mask) || mask < 0 || mask > 15) {
     throw new Error(`掩码越界: ${mask}`);
   }
-  const idx = terrain.mapping[mask];
-  if (!Number.isInteger(idx) || idx < 0) {
-    throw new Error(`地形 ${terrain.id} 的 mapping[${mask}] 不是合法图集索引: ${String(idx)}`);
+  const entry = terrain.mapping[mask];
+  if (entry === undefined) {
+    throw new Error(`地形 ${terrain.id} 的 mapping[${mask}] 缺失`);
   }
-  return idx;
+  if (typeof entry === 'number') {
+    if (!Number.isInteger(entry) || entry < 0) {
+      throw new Error(`地形 ${terrain.id} 的 mapping[${mask}] 不是合法图集索引: ${String(entry)}`);
+    }
+    return entry;
+  }
+  return entry;
 }
 
-/** 校验一份 16 项映射（长度、整数、范围由调用方结合图集格子数二次校验）。 */
-export function validateMapping(mapping: unknown): mapping is number[] {
+/** 映射项若是动画片段则返回之，否则 null。 */
+export function animatedClipAt(terrain: TerrainDef, mask: number): AnimClip | null {
+  const entry = mappingEntryFor(terrain, mask);
+  return typeof entry === 'number' ? null : entry;
+}
+
+/** 静态映射项的图集索引；对动画片段返回其首帧索引（仅用于缩略图等展示）。 */
+export function staticFrameIndex(terrain: TerrainDef, mask: number): number {
+  const entry = mappingEntryFor(terrain, mask);
+  if (typeof entry === 'number') return entry;
+  const frames = entry.kind === 'clips' ? entry.clips : entry.frames;
+  return frames.length > 0 ? frames[0].frame : 0;
+}
+
+/**
+ * 取某地形在给定掩码下应使用的真实图集索引（仅静态映射项）。
+ * 动画映射项需要按当前拍求值，请改用 animatedClipAt + resolveFrame。
+ */
+export function atlasIndexFor(terrain: TerrainDef, mask: number): number {
+  const entry = mappingEntryFor(terrain, mask);
+  if (typeof entry !== 'number') {
+    throw new Error(`地形 ${terrain.id} 的 mapping[${mask}] 是动画片段，需按拍号求值`);
+  }
+  return entry;
+}
+
+/** 校验一份 16 项映射：每项为非负整数或合法动画片段（片段内部由 validateAnimClip 校验）。 */
+export function validateMapping(mapping: unknown): mapping is MappingEntry[] {
   return (
     Array.isArray(mapping) &&
     mapping.length === MASK_COUNT &&
-    mapping.every((v) => Number.isInteger(v) && v >= 0)
+    mapping.every(
+      (v) => (typeof v === 'number' && Number.isInteger(v) && v >= 0) ||
+        (typeof v === 'object' && v !== null),
+    )
   );
 }
 

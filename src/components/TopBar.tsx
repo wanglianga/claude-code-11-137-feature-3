@@ -112,6 +112,10 @@ export function TopBar() {
           <Icon name="play" />
           <span className="btn-label">自检</span>
         </button>
+        <button className="icon-btn" title="动画时钟 / 片段 / 分相位调度" onClick={() => store.setModal('animation')}>
+          <Icon name="clock" />
+          <span className="btn-label">动画</span>
+        </button>
         <button className="icon-btn" title="载入跨块验证演示工程" onClick={() => store.loadDemoProject()}>
           <Icon name="spark" />
           <span className="btn-label">演示工程</span>

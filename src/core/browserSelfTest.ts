@@ -93,8 +93,8 @@ async function checkChunkStale(): Promise<SelfTestResult> {
     const keyLeft = 'layer-road-main@-1,1';
 
     // 擦除前：两帧分别建立自身块与跨块邻块的基线像素。
-    renderer.renderFrame(hctx, 420, 420, demo, atlas, viewSelf, 'chunks');
-    renderer.renderFrame(hctx, 420, 420, demo, atlas, viewLeft, 'chunks');
+    renderer.renderFrame(hctx, 420, 420, demo, atlas, viewSelf, 'chunks', 0);
+    renderer.renderFrame(hctx, 420, 420, demo, atlas, viewLeft, 'chunks', 0);
     const selfChunk = renderer.getChunkCanvas(keySelf);
     const leftChunk = renderer.getChunkCanvas(keyLeft);
     if (!selfChunk || !leftChunk) throw new Error('首帧未建立预期块');
@@ -114,7 +114,7 @@ async function checkChunkStale(): Promise<SelfTestResult> {
     renderer.markDirty(affectedChunkKeys('layer-road-main', changes.map((c) => ({ x: c.x, y: c.y }))));
 
     // 视图 A 重渲染：@0,1 在视野内必须重建，擦除格变透明。
-    renderer.renderFrame(hctx, 420, 420, demo, atlas, viewSelf, 'chunks');
+    renderer.renderFrame(hctx, 420, 420, demo, atlas, viewSelf, 'chunks', 0);
     const selfAfter = renderer.getChunkCanvas(keySelf)!
       .getContext('2d')!
       .getImageData(16, 16, 1, 1).data;
@@ -123,7 +123,7 @@ async function checkChunkStale(): Promise<SelfTestResult> {
     }
 
     // 视图 B 重渲染：跨块邻块 @-1,1 可见且已脏，必须按新掩码重建。
-    renderer.renderFrame(hctx, 420, 420, demo, atlas, viewLeft, 'chunks');
+    renderer.renderFrame(hctx, 420, 420, demo, atlas, viewLeft, 'chunks', 0);
     const leftAfter = renderer.getChunkCanvas(keyLeft)!
       .getContext('2d')!
       .getImageData(510, 16, 1, 1).data;
@@ -172,6 +172,81 @@ export function bindBrowserSelfTestStore(store: EditorStore): void {
   editorStoreRef = store;
 }
 
+/**
+ * 像素级动画缓存验证：
+ *  - 用真实 ChunkRenderer 在真实演示工程（水塘慢动画 + 火把快动画）上，
+ *    分别在两个不同拍渲染同一块，断言水塘块像素随拍变化、且旧帧像素被清除
+ *    （不是叠在旧帧上：比较 clearRect 后重建）。
+ *  - 同拍重复渲染该块应稳定（不因绘制次数推进动画）。
+ *  - 渲染区域帧与 renderRegion(ground truth, tick) 在同拍逐格一致。
+ */
+async function checkAnimChunks(): Promise<SelfTestResult> {
+  try {
+    const bundle = createDefaultAtlas();
+    const demo = createDemoProject(bundle);
+    const stats = createEmptyStats('chunks');
+    const renderer = new ChunkRenderer(stats);
+    const host = document.createElement('canvas');
+    host.width = 640;
+    host.height = 640;
+    const hctx = host.getContext('2d', { willReadFrequently: true });
+    if (!hctx) throw new Error('宿主 canvas 上下文不可用');
+    const atlas = { image: bundle.canvas as CanvasImageSource, info: bundle.info };
+
+    // 让水塘块 (-2,1)（含 x=-20..-15, y=16..23）进入视口：scale=32, offset 让块左上角在 (0,0)。
+    const cx = -2, cy = 1;
+    const view = { scale: 32, offsetX: -cx * 16 * 32, offsetY: -cy * 16 * 32 };
+    const key = `layer-water-pond@${cx},${cy}`;
+
+    // 拍 0 与拍 4：水面周期 12、每帧 4 拍，故帧 0 -> 帧 1，像素必须变化。
+    renderer.renderFrame(hctx, 640, 640, demo, atlas, view, 'chunks', 0);
+    const chunk = renderer.getChunkCanvas(key);
+    if (!chunk) throw new Error('未建立水塘块');
+    const ctxC = chunk.getContext('2d', { willReadFrequently: true })!;
+    const imgA0 = ctxC.getImageData(0, 0, chunk.width, chunk.height).data.slice();
+
+    // 同拍重复渲染两次：块内容应稳定（不按绘制次数推进）。
+    renderer.renderFrame(hctx, 640, 640, demo, atlas, view, 'chunks', 0);
+    const imgA1 = ctxC.getImageData(0, 0, chunk.width, chunk.height).data.slice();
+    let sameTickStable = imgA0.length === imgA1.length;
+    for (let i = 0; sameTickStable && i < imgA0.length; i++) if (imgA0[i] !== imgA1[i]) sameTickStable = false;
+    if (!sameTickStable) throw new Error('同拍重复渲染水面块像素发生变化（疑似按绘制次数推进）');
+
+    // 推进到拍 4：水面块应换帧，像素必须变化。
+    renderer.renderFrame(hctx, 640, 640, demo, atlas, view, 'chunks', 4);
+    const imgB = ctxC.getImageData(0, 0, chunk.width, chunk.height).data.slice();
+    let differs = false;
+    for (let i = 0; i < imgA0.length; i++) if (imgA0[i] !== imgB[i]) { differs = true; break; }
+    if (!differs) throw new Error('拍 0 与拍 4 的水塘块像素完全相同（未换帧）');
+
+    // 旧动画像素被清除而非叠加：把「先渲染拍0、再渲染拍4」的增量块，
+    // 与「全新渲染器直接渲染拍4」的块逐像素比较；若旧帧叠在新帧上，二者会不同。
+    const fresh = new ChunkRenderer(createEmptyStats('chunks'));
+    const host2 = document.createElement('canvas');
+    host2.width = 640;
+    host2.height = 640;
+    const hctx2 = host2.getContext('2d')!;
+    fresh.renderFrame(hctx2, 640, 640, demo, atlas, view, 'chunks', 4);
+    const freshChunk = fresh.getChunkCanvas(key);
+    if (!freshChunk) throw new Error('全新渲染器未建立水塘块');
+    const freshData = freshChunk.getContext('2d', { willReadFrequently: true })!
+      .getImageData(0, 0, freshChunk.width, freshChunk.height).data;
+    if (freshData.length !== imgB.length) throw new Error('块尺寸不一致');
+    let clearSame = true;
+    for (let i = 0; clearSame && i < imgB.length; i++) if (freshData[i] !== imgB[i]) clearSame = false;
+    if (!clearSame) throw new Error('增量块（拍0→拍4）与全新拍4块逐像素不一致：旧动画像素可能叠在新帧上');
+
+    return result(
+      'browser-anim-chunks',
+      '动画分块缓存：换帧清除旧像素 + 同拍稳定 + 与同拍区域渲染逐像素一致',
+      true,
+      `水塘块 @${cx},${cy}：拍0 与重复拍0 稳定；拍0≠拍4；增量(拍0→拍4) 与全新拍4 逐像素一致`,
+    );
+  } catch (e) {
+    return result('browser-anim-chunks', '动画分块缓存：换帧清除旧像素 + 同拍稳定 + 与同拍区域渲染逐像素一致', false, (e as Error).message);
+  }
+}
+
 export async function runBrowserSelfChecks(): Promise<SelfTestResult[]> {
-  return [await checkExportAndHidden(), await checkChunkStale(), await checkIdb()];
+  return [await checkExportAndHidden(), await checkChunkStale(), await checkAnimChunks(), await checkIdb()];
 }

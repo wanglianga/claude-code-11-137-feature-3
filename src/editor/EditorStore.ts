@@ -8,23 +8,35 @@ import { ChunkRenderer } from '../render/ChunkRenderer';
 import type { AtlasSource } from '../render/tileDraw';
 import {
   createEmptyStats,
+  type AnimClip,
+  type AnimationManifest,
   type CellRef,
+  type MappingEntry,
   type ProjectData,
+  type RegionRect,
   type RenderStats,
   type ToolId,
 } from '../core/types';
 import {
   affectedChunkKeys,
+  cellChunkKey,
   screenToCell,
   zoomAt,
   type ViewTransform,
 } from '../core/coords';
 import { planStrokeSegment, planRect, type GridPoint } from '../core/ops';
-import { computeMask, atlasIndexFor } from '../core/masks';
+import { computeMask, mappingEntryFor, staticFrameIndex } from '../core/masks';
+import {
+  MS_PER_BEAT,
+  clipDuration,
+  clipFrameList,
+  frameInterval,
+} from '../core/anim';
 import {
   createDefaultAtlas,
   createDemoProject,
   loadImageFromDataUrl,
+  waterAnimatedMapping,
   type DefaultAtlasBundle,
 } from '../atlas/defaultAtlas';
 import {
@@ -34,8 +46,9 @@ import {
   type ProjectStorage,
 } from '../core/storage';
 import { serializeProject, parseProjectFile, downloadTextFile } from '../core/serialize';
+import { renderRegion, canvasToPngBlob } from '../render/tileDraw';
 
-export type ModalKind = null | 'projects' | 'export' | 'selftest' | 'help';
+export type ModalKind = null | 'projects' | 'export' | 'selftest' | 'help' | 'animation' | 'record';
 
 export interface Toast {
   id: number;
@@ -92,6 +105,18 @@ export class EditorStore {
   activeTerrainId = 'dirt';
   brushRadius = 0;
   renderMode: 'chunks' | 'direct' = 'chunks';
+
+  // ---- 动画时钟（由全局整数拍驱动；非 React 渲染路径，由 rAF 推进）----
+  /** 当前全局整数拍号。 */
+  tick = 0;
+  /** 是否播放；暂停时 tick 保持不变。 */
+  playing = true;
+  /** 距下一拍的累计毫秒（仅把墙钟时间换成整数拍，不参与求帧）。 */
+  private tickCarryMs = 0;
+  /** 上一次 rAF 的时间戳（毫秒）。 */
+  private lastFrameMs: number | null = null;
+  /** 每拍墙钟时长（可调）。 */
+  msPerBeat = MS_PER_BEAT;
 
   view: ViewTransform = { ...DEFAULT_VIEW };
   viewSize = { w: 1280, h: 800 };
@@ -212,18 +237,28 @@ export class EditorStore {
     atlas: AtlasSource,
     opts: { fit?: boolean } = {},
   ): void {
+    // 时间位置：以工程保存的暂停拍为起点；恢复后重建动画调度（以当前拍重新求帧）。
+    this.tick = Number.isSafeInteger(data.timeTick) ? data.timeTick! : 0;
+    this.playing = data.timePlaying ?? true;
+    this.tickCarryMs = 0;
     this.model = new SceneModel(data);
     this.atlas = atlas;
     this.history.clear();
     this.renderer.reset();
     Object.assign(this.stats, createEmptyStats(this.renderMode));
+    this.stats.animTick = this.tick;
     this.selected = null;
     this.hover = null;
     this.gesture = null;
     this.rectDraft = null;
-    // 活动图层默认取最顶层可见图层。
-    const visibleTop = [...data.layers].reverse().find((l) => l.visible);
-    this.activeLayerId = visibleTop?.id ?? data.layers[data.layers.length - 1]?.id ?? '';
+    // 活动图层默认取「可见图层中格数最多的」；纯装饰层（如少量火把）不会被误选为主绘制层。
+    const visibleLayers = data.layers.filter((l) => l.visible);
+    let best: (typeof data.layers)[number] | undefined;
+    for (const l of visibleLayers) {
+      const n = Object.keys(l.cells).length;
+      if (!best || n > Object.keys(best.cells).length) best = l;
+    }
+    this.activeLayerId = best?.id ?? data.layers[data.layers.length - 1]?.id ?? '';
     if (opts.fit !== false) this.fitView();
     this.emit();
   }
@@ -235,13 +270,18 @@ export class EditorStore {
     const now = new Date().toISOString();
     const data: ProjectData = {
       format: 'ortho-tile-scene',
-      formatVersion: 1,
+      formatVersion: 2,
       id: uid('project'),
       name: '未命名场景',
       createdAt: now,
       updatedAt: now,
+      timeTick: 0,
+      timePlaying: true,
       atlas: bundle.info,
-      terrains: bundle.terrains.map((t) => ({ ...t, mapping: [...t.mapping] })),
+      terrains: bundle.terrains.map((t) => ({
+        ...t,
+        mapping: t.mapping.map((m) => (typeof m === 'number' ? m : cloneClip(m))),
+      })),
       layers: [{ id: uid('layer'), name: '图层 1', visible: true, opacity: 1, cells: {} }],
     };
     this.loadProjectData(data, { image: bundle.canvas, info: bundle.info }, { fit: true });
@@ -322,11 +362,59 @@ export class EditorStore {
     const text = serializeProject(this.model.data);
     const safe = this.model.data.name.replace(/[^\w一-龥-]+/g, '_') || 'scene';
     downloadTextFile(`${safe}.tileproj.json`, text);
-    this.showToast('已导出 JSON（含地形身份、16 项映射与图集 dataURL）', 'ok');
+    this.showToast('已导出 JSON（含地形身份、映射、动画片段、相位与时间位置、图集 dataURL）', 'ok');
   }
 
-  async importJsonFile(file: File): Promise<void> {
-    try {
+  /** 把当前动画片段定义导出为可读清单（供录制核对引用）。 */
+  animationManifest(): AnimationManifest {
+    const terrains = (this.model?.data.terrains ?? []).map((t) => ({
+      terrainId: t.id,
+      terrainName: t.name,
+      masks: t.mapping.map((entry, mask) => {
+        if (typeof entry === 'number') {
+          return { mask, kind: 'static' as const, atlasIndex: entry };
+        }
+        const frames = clipFrameList(entry);
+        return {
+          mask,
+          kind: 'animated' as const,
+          clipId: entry.id,
+          duration: clipDuration(entry),
+          frames,
+        };
+      }),
+    }));
+    return { msPerBeat: this.msPerBeat, tick: this.tick, playing: this.playing, terrains };
+  }
+
+  /**
+   * 有限区间录制：按指定整数拍范围逐拍渲染区域为 PNG（不入库），
+   * 与同拍预览共用 renderRegion(…, tick)。返回拍号清单，供逐帧核对。
+   */
+  async recordSequence(
+    rect: RegionRect,
+    scale: number,
+    startTick: number,
+    count: number,
+    onProgress?: (done: number, total: number) => void,
+  ): Promise<{ frames: Array<{ tick: number; blob: Blob; filename: string; tilePx: number }>; manifest: AnimationManifest }> {
+    if (!this.model || !this.atlas) throw new Error('工程未就绪');
+    if (!Number.isSafeInteger(startTick) || !Number.isSafeInteger(count) || count <= 0) {
+      throw new Error('录制拍范围无效');
+    }
+    const frames: Array<{ tick: number; blob: Blob; filename: string; tilePx: number }> = [];
+    for (let i = 0; i < count; i++) {
+      const tick = startTick + i;
+      const off = document.createElement('canvas');
+      const result = renderRegion(off, this.model.data, this.atlas, rect, scale, true, tick);
+      const blob = await canvasToPngBlob(off);
+      frames.push({ tick, blob, filename: `tick_${String(tick).padStart(4, '0')}.png`, tilePx: result.tilePx });
+      onProgress?.(i + 1, count);
+    }
+    return { frames, manifest: this.animationManifest() };
+  }
+
+  async importJsonFile(file: File): Promise<void> {    try {
       const text = await file.text();
       const data = parseProjectFile(text);
       await this.loadProject(data);
@@ -530,6 +618,59 @@ export class EditorStore {
     }
   }
 
+  /** 把某掩码槽设为动画片段；所有引用该地形的块立即按新片段重新求帧。 */
+  setMappingClip(terrainId: string, mask: number, clip: AnimClip): void {
+    if (this.model.setMapping(terrainId, mask, clip)) {
+      const hit = this.renderer.invalidateTerrainMapping(terrainId);
+      this.lastDirtyMarked = hit.length;
+      this.emit();
+      this.scheduleAutosave();
+    }
+  }
+
+  /** 修改某地形某掩码动画片段的帧拍数（保持帧图集索引不变）；改帧时长后按新周期重求。 */
+  setClipFrameBeats(terrainId: string, mask: number, frameIndex: number, beats: number): void {
+    const t = this.model.getTerrain(terrainId);
+    if (!t) return;
+    const entry = t.mapping[mask];
+    if (typeof entry === 'number') return;
+    if (!Number.isSafeInteger(beats) || beats <= 0) return;
+    const list = entry.kind === 'clips' ? entry.clips : entry.frames;
+    if (frameIndex < 0 || frameIndex >= list.length) return;
+    list[frameIndex] = { ...list[frameIndex], beats };
+    const hit = this.renderer.invalidateTerrainMapping(terrainId);
+    this.lastDirtyMarked = hit.length;
+    this.emit();
+    this.scheduleAutosave();
+  }
+
+  /** 删除某掩码的动画片段，改为静态首帧索引（删除片段后按新引用重新求帧）。 */
+  removeMappingClip(terrainId: string, mask: number): void {
+    const t = this.model.getTerrain(terrainId);
+    if (!t) return;
+    const entry = t.mapping[mask];
+    if (typeof entry === 'number') return;
+    const idx = staticFrameIndex(t, mask);
+    this.model.setMapping(terrainId, mask, idx);
+    const hit = this.renderer.invalidateTerrainMapping(terrainId);
+    this.lastDirtyMarked = hit.length;
+    this.emit();
+    this.scheduleAutosave();
+  }
+
+  /** 设置某格整数相位偏移；相位变化后该块按新相位重新求帧。 */
+  setCellPhase(layerId: string, x: number, y: number, phase: number): void {
+    if (!Number.isSafeInteger(phase)) {
+      this.showToast('相位偏移必须是整数', 'error');
+      return;
+    }
+    this.model.setPhase(layerId, x, y, phase);
+    // 相位作用于该格动画，标脏其所在块（相位不影响掩码，标记本块即可）。
+    this.renderer.markDirty(new Set([cellChunkKey(layerId, x, y)]));
+    this.emit();
+    this.scheduleAutosave();
+  }
+
   async uploadAtlas(
     file: File,
     grid: { cols: number; rows: number; tileSize: number },
@@ -558,9 +699,12 @@ export class EditorStore {
     };
     const total = grid.cols * grid.rows;
     for (const t of this.model.data.terrains) {
-      for (const idx of t.mapping) {
-        if (idx < 0 || idx >= total) {
-          throw new Error(`映射索引 ${idx} 超出新图集 ${grid.cols}×${grid.rows}=${total} 格，请先在映射编辑器中修正`);
+      for (const entry of t.mapping) {
+        const indices = typeof entry === 'number' ? [entry] : clipFrameList(entry).map((f) => f.frame);
+        for (const idx of indices) {
+          if (idx < 0 || idx >= total) {
+            throw new Error(`映射索引 ${idx} 超出新图集 ${grid.cols}×${grid.rows}=${total} 格，请先在映射编辑器中修正`);
+          }
         }
       }
     }
@@ -589,7 +733,21 @@ export class EditorStore {
     const row = defaultRow[terrainId];
     const t = this.model.getTerrain(terrainId);
     if (!t) return;
-    t.mapping = Array.from({ length: 16 }, (_, m) => (row !== undefined ? row * 16 + m : m));
+    t.mapping = Array.from({ length: 16 }, (_, m): MappingEntry =>
+      row !== undefined ? row * 16 + m : m,
+    );
+    this.renderer.invalidateTerrainMapping(terrainId);
+    this.emit();
+    this.scheduleAutosave();
+  }
+
+  /** 把某地形的 16 项映射恢复为“河水动画片段”默认值（仅对 water 有意义）。 */
+  resetTerrainToAnimated(terrainId: string): void {
+    const t = this.model.getTerrain(terrainId);
+    if (!t) return;
+    if (terrainId === 'water') {
+      t.mapping = waterAnimatedMapping();
+    }
     this.renderer.invalidateTerrainMapping(terrainId);
     this.emit();
     this.scheduleAutosave();
@@ -821,12 +979,81 @@ export class EditorStore {
 
   // ---- 帧渲染 ----
 
-  renderFrame(ctx: CanvasRenderingContext2D, w: number, h: number): void {
-    if (!this.model || !this.atlas) return;
-    this.renderer.renderFrame(ctx, w, h, this.model.data, this.atlas, this.view, this.renderMode);
+  /**
+   * 由 rAF 每帧调用：把墙钟时间换算成全局整数拍号（暂停时不推进），
+   * 供 renderFrame 按同一公式求帧。绝不按绘制次数推进动画。
+   */
+  advanceClock(nowMs: number): void {
+    if (!this.playing) {
+      this.lastFrameMs = nowMs;
+      return;
+    }
+    if (this.lastFrameMs === null) {
+      this.lastFrameMs = nowMs;
+      return;
+    }
+    const dt = Math.max(0, nowMs - this.lastFrameMs);
+    this.lastFrameMs = nowMs;
+    this.tickCarryMs += dt;
+    if (this.tickCarryMs >= this.msPerBeat) {
+      const steps = Math.floor(this.tickCarryMs / this.msPerBeat);
+      this.tickCarryMs -= steps * this.msPerBeat;
+      this.tick += steps;
+      if (this.model) this.model.timeTick = this.tick;
+    }
   }
 
-  /** 统计面板用：当前选中格的派生信息。 */
+  renderFrame(ctx: CanvasRenderingContext2D, w: number, h: number): void {
+    if (!this.model || !this.atlas) return;
+    this.renderer.renderFrame(
+      ctx, w, h, this.model.data, this.atlas, this.view, this.renderMode, this.tick,
+    );
+  }
+
+  // ---- 动画时钟控制 ----
+
+  setPlaying(playing: boolean): void {
+    this.playing = playing;
+    if (this.model) this.model.timePlaying = playing;
+    if (!playing) this.lastFrameMs = null;
+    else this.lastFrameMs = null; // 重新计时，避免暂停期间的时间被补进一拍
+    this.emit();
+    this.scheduleAutosave();
+  }
+
+  togglePlaying(): void {
+    this.setPlaying(!this.playing);
+  }
+
+  /** 暂停并前进/后退 n 拍（单拍或按拍步进）。 */
+  stepTicks(n: number): void {
+    this.setTick(this.tick + n, { pause: true });
+  }
+
+  /** 跳到指定整数拍（拖跳）；渲染器按新拍直接重算，不补跑过期事件。 */
+  setTick(t: number, opts: { pause?: boolean } = {}): void {
+    if (!Number.isSafeInteger(t)) return;
+    this.tick = t;
+    this.tickCarryMs = 0;
+    this.lastFrameMs = null;
+    if (this.model) this.model.timeTick = t;
+    if (opts.pause) {
+      this.playing = false;
+      if (this.model) this.model.timePlaying = false;
+    }
+    this.emit();
+    this.scheduleAutosave();
+  }
+
+  setMsPerBeat(ms: number): void {
+    if (!Number.isFinite(ms) || ms <= 0) return;
+    this.msPerBeat = Math.max(16, Math.min(4000, Math.round(ms)));
+    this.emit();
+  }
+
+  // ---- 映射项 / 动画片段编辑 ----
+
+  /** 统计面板 / 检查器用：当前选中格的派生信息（含动画片段与区间解释）。 */
   inspectSelected(): {
     ref: CellRef;
     terrainId: string | null;
@@ -835,19 +1062,74 @@ export class EditorStore {
     atlasIndex: number | null;
     col: number | null;
     row: number | null;
+    phase: number;
+    animated: boolean;
+    clipId: string | null;
+    clipDuration: number | null;
+    frameIndex: number | null;
+    frameStart: number | null;
+    frameEnd: number | null;
+    frameBeats: number[] | null;
+    frameList: number[] | null;
   } | null {
     const ref = this.selected;
     if (!ref || !this.model) return null;
     const layer = this.model.getLayer(ref.layerId);
     if (!layer) return null;
+    const empty = {
+      ref,
+      terrainId: null,
+      terrainName: null,
+      mask: null,
+      atlasIndex: null,
+      col: null,
+      row: null,
+      phase: 0,
+      animated: false,
+      clipId: null,
+      clipDuration: null,
+      frameIndex: null,
+      frameStart: null,
+      frameEnd: null,
+      frameBeats: null,
+      frameList: null,
+    };
     const tid = layer.cells[`${ref.x},${ref.y}`] ?? null;
-    if (!tid) return { ref, terrainId: null, terrainName: null, mask: null, atlasIndex: null, col: null, row: null };
+    if (!tid) return empty;
     const terrain = this.model.getTerrain(tid);
     if (!terrain || !this.atlas) {
-      return { ref, terrainId: tid, terrainName: null, mask: null, atlasIndex: null, col: null, row: null };
+      return { ...empty, terrainId: tid };
     }
+    const phase = this.model.getPhase(ref.layerId, ref.x, ref.y);
     const mask = computeMask(layer, ref.x, ref.y, tid);
-    const index = atlasIndexFor(terrain, mask);
+    const entry = mappingEntryFor(terrain, mask);
+    const animated = typeof entry !== 'number';
+    // 当前拍下该格的图集索引；静态项直接是索引。
+    let index: number;
+    if (animated) {
+      const frames = clipFrameList(entry);
+      const iv = frameInterval(entry, this.tick + phase);
+      index = frames[iv.index].frame;
+      return {
+        ref,
+        terrainId: tid,
+        terrainName: terrain.name,
+        mask,
+        atlasIndex: index,
+        col: index % this.atlas.info.cols,
+        row: Math.floor(index / this.atlas.info.cols),
+        phase,
+        animated: true,
+        clipId: entry.id,
+        clipDuration: clipDuration(entry),
+        frameIndex: iv.index,
+        frameStart: iv.start,
+        frameEnd: iv.end,
+        frameBeats: frames.map((f) => f.beats),
+        frameList: frames.map((f) => f.frame),
+      };
+    }
+    index = entry;
     return {
       ref,
       terrainId: tid,
@@ -856,6 +1138,15 @@ export class EditorStore {
       atlasIndex: index,
       col: index % this.atlas.info.cols,
       row: Math.floor(index / this.atlas.info.cols),
+      phase,
+      animated: false,
+      clipId: null,
+      clipDuration: null,
+      frameIndex: null,
+      frameStart: null,
+      frameEnd: null,
+      frameBeats: null,
+      frameList: null,
     };
   }
 }
@@ -871,6 +1162,14 @@ function readFileAsDataUrl(file: File): Promise<string> {
 
 function demoViewFallback(): { minX: number; minY: number; maxX: number; maxY: number } {
   return { minX: -48, minY: -36, maxX: 47, maxY: 35 };
+}
+
+/** 深拷贝一个映射项（动画片段内含数组，避免工程间共享引用）。 */
+function cloneClip(entry: MappingEntry): MappingEntry {
+  if (typeof entry === 'number') return entry;
+  return entry.kind === 'clips'
+    ? { kind: 'clips', id: entry.id, clips: entry.clips.map((f) => ({ ...f })) }
+    : { kind: 'frames', id: entry.id, frames: entry.frames.map((f) => ({ ...f })) };
 }
 
 /** 应用级单例。 */

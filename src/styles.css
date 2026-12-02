@@ -133,11 +133,19 @@ input, select { font-family: inherit; font-size: 12.5px; }
   position: absolute; left: 10px; bottom: 10px;
   display: flex; gap: 8px; align-items: center; pointer-events: none;
   font-family: var(--mono); font-size: 11px; color: var(--text-dim);
+  flex-wrap: wrap; max-width: 70%;
 }
 .hud-chip {
   background: rgba(20,23,31,.78); border: 1px solid var(--border);
   padding: 4px 9px; border-radius: 20px; backdrop-filter: blur(4px);
 }
+.hud-chip.anim { color: #ffd98a; border-color: rgba(245,166,35,.5); }
+.hud-btn {
+  pointer-events: auto; cursor: pointer;
+  background: rgba(20,23,31,.88); border: 1px solid var(--border); color: var(--text-dim);
+  padding: 3px 8px; border-radius: 14px; font-family: var(--mono); font-size: 11px;
+}
+.hud-btn:hover { background: var(--bg-hover); color: var(--text); }
 .stage-badge {
   position: absolute; right: 10px; top: 10px;
   background: rgba(20,23,31,.78); border: 1px solid var(--border);
@@ -407,3 +415,50 @@ input, select { font-family: inherit; font-size: 12.5px; }
   .tool-btn .btn-label { display: none; }
   .tool-btn { padding: 7px; }
 }
+
+/* ---------- 动画：检查器解释 / 掩码槽 / 动画面板 / 片段编辑 ---------- */
+.anim-interpret {
+  margin-top: 10px; padding: 9px 11px; border-radius: 8px;
+  background: rgba(245,166,35,.08); border: 1px solid rgba(245,166,35,.35);
+  font-size: 11.5px; line-height: 1.6; color: var(--text-dim);
+}
+.anim-interpret .ai-title { color: #ffd98a; font-weight: 700; font-size: 12px; margin-bottom: 4px; }
+.anim-interpret code { font-family: var(--mono); color: #ffd98a; }
+.ai-intervals { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
+.ai-iv {
+  font-family: var(--mono); font-size: 10.5px; color: var(--text-faint);
+  background: rgba(0,0,0,.28); border: 1px solid var(--border-soft); border-radius: 5px; padding: 2px 6px;
+}
+.ai-iv.on { color: #9ff0c8; border-color: var(--ok); background: rgba(76,195,138,.16); font-weight: 700; }
+.ai-actions { display: flex; gap: 6px; align-items: center; margin-top: 8px; }
+.ai-actions label { font-size: 10.5px; color: var(--text-faint); }
+.ai-actions .num-input { width: 76px; }
+
+.mask-slot.animated { border-color: rgba(245,166,35,.6); }
+.mask-slot .slot-anim {
+  position: absolute; top: 3px; left: 4px; font-size: 10px; color: #ffd98a;
+  text-shadow: 0 0 4px rgba(0,0,0,.9);
+}
+
+.clip-editor { margin-top: 8px; border-top: 1px solid var(--border-soft); padding-top: 6px; }
+.clip-row { display: grid; grid-template-columns: 42px 1fr 72px; gap: 6px; align-items: center; font-size: 11px; margin-bottom: 4px; }
+.clip-row.clip-head { color: var(--text-faint); font-size: 10.5px; }
+.clip-row .mono { font-family: var(--mono); }
+.beats-input { width: 64px; padding: 3px 5px; }
+.btn.tiny { font-size: 11px; padding: 4px 8px; margin-top: 4px; }
+
+.anim-clock { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+.anim-clock .divider { width: 1px; height: 22px; background: var(--border); margin: 0 4px; }
+.anim-stats { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+.anim-terrain { border: 1px solid var(--border-soft); border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; background: var(--bg-elev-2); }
+.anim-terrain-head { display: flex; gap: 8px; align-items: baseline; margin-bottom: 6px; }
+.anim-terrain-head .t-name { font-weight: 700; font-size: 13px; }
+.anim-terrain-head .t-id { font-family: var(--mono); font-size: 10.5px; color: var(--text-faint); }
+.anim-clip { border-top: 1px dashed var(--border-soft); padding-top: 6px; margin-top: 6px; }
+.anim-clip-head { display: flex; gap: 14px; flex-wrap: wrap; font-size: 11.5px; color: var(--text-dim); margin-bottom: 6px; }
+.anim-frames { display: flex; gap: 8px; flex-wrap: wrap; }
+.anim-frame {
+  display: flex; gap: 5px; align-items: center; background: rgba(0,0,0,.22);
+  border: 1px solid var(--border-soft); border-radius: 6px; padding: 4px 8px;
+}
+.af-idx { font-size: 10.5px; color: var(--text-faint); }

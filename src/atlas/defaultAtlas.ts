@@ -1,15 +1,22 @@
 // 内置“虚构地形”图集：纯代码绘制的同尺寸正方形贴片网格。
-// 布局固定为 16 列 × 4 行，单片 32px；每一行是一种地形的完整 16 掩码变体，
-// 行内列号恰好等于掩码和，因此默认 mapping[mask] = row*16 + mask（identityMapping）。
-// 绘制出的变体严格按掩码连接方向伸臂：相邻同类格拼合后，转弯/接头自然连续；
-// 掩码缺少的方向不画到边，擦除邻格后重算掩码就会换成“封头/拐角”贴片。
+// 布局为 16 列 × 8 行，单片 32px：
+//   第 0..3 行是草地/泥土/石板/河水的静态 16 掩码变体（行内列 == 掩码和）；
+//   第 3 行同时是河水动画的第 0 帧，第 4、5 行是河水动画的第 1、2 帧；
+//   第 6、7 行是火把动画的两帧（透明背景，叠在其它图层之上）。
+// 水的每帧 4 拍（慢、长帧），火把每帧 1 拍（快、短帧），用于验证同屏多速率动画。
 
-import type { AtlasInfo, TerrainDef } from '../core/types';
+import type { AnimClip, AtlasInfo, MappingEntry, TerrainDef } from '../core/types';
 import { bresenhamLine } from '../core/ops';
 
 export const ATLAS_TILE = 32;
 export const ATLAS_COLS = 16;
-export const ATLAS_ROWS = 4;
+export const ATLAS_ROWS = 8;
+
+// 动画帧行号。
+const WATER_FRAME_ROWS = [3, 4, 5] as const;
+const TORCH_FRAME_ROWS = [6, 7] as const;
+const WATER_BEATS = 4;
+const TORCH_BEATS = 1;
 
 export interface DefaultAtlasBundle {
   canvas: HTMLCanvasElement;
@@ -67,8 +74,11 @@ const TERRAIN_META = [
   { id: 'grass', name: '青草地', color: '#5ea84e' },
   { id: 'dirt', name: '泥土路', color: '#b0824f' },
   { id: 'stone', name: '石板路', color: '#9aa3ad' },
-  { id: 'water', name: '河水', color: '#3f7fb9' },
+  { id: 'water', name: '河水（动画）', color: '#3f7fb9' },
 ] as const;
+
+/** 火把不是一个可绘制的“地形”（无 16 映射），仅用于动画装饰层；此 id 只作数据身份。 */
+export const TORCH_TERRAIN_ID = 'torch';
 
 /** 构造某掩码对应的连通形状路径（中心圆 + 朝各连接方向的臂）。 */
 function connectedPath(mask: number, halfW: number, centerR: number, overshoot: number): Path2D {
@@ -162,23 +172,88 @@ function paintStoneTexture(ctx: CanvasRenderingContext2D, mask: number, seed: nu
   }
 }
 
-function paintWaterTexture(ctx: CanvasRenderingContext2D, mask: number, seed: number): void {
-  const rnd = mulberry32(seed * 32452843 + mask * 6151 + 23);
-  ctx.strokeStyle = 'rgba(255,255,255,0.38)';
+function paintWaterTexture(ctx: CanvasRenderingContext2D, mask: number, seed: number, variant = 0): void {
+  const rnd = mulberry32(seed * 32452843 + mask * 6151 + 23 + variant * 101);
+  // 波峰在相邻帧之间水平/垂直轻微移动，形成缓慢起伏，而不是整片同时闪烁。
+  const phase = variant * 2.1;
+  ctx.strokeStyle = 'rgba(255,255,255,0.42)';
   ctx.lineWidth = 1.4;
   for (let i = 0; i < 4; i++) {
-    const y = 6 + i * 7 + rnd() * 2;
-    const x0 = 2 + rnd() * 6;
+    const y = 6 + i * 7 + Math.sin(phase + i) * 1.6 + rnd() * 1.2;
+    const x0 = 2 + ((variant * 3 + i * 2) % 8) + rnd() * 4;
     ctx.beginPath();
     ctx.moveTo(x0, y);
     ctx.quadraticCurveTo(x0 + 5, y - 2.4, x0 + 10, y);
     ctx.quadraticCurveTo(x0 + 15, y + 2.4, x0 + 22 + rnd() * 4, y);
     ctx.stroke();
   }
+  // 高光点随帧漂移。
   for (let i = 0; i < 10; i++) {
-    ctx.fillStyle = PALETTES.water.specks[Math.floor(rnd() * 3)];
-    ctx.fillRect(rnd() * ATLAS_TILE, rnd() * ATLAS_TILE, 1.5, 1.5);
+    ctx.fillStyle = PALETTES.water.specks[(Math.floor(rnd() * 3) + variant) % 4];
+    const sx = (rnd() * ATLAS_TILE + variant * 5) % ATLAS_TILE;
+    const sy = (rnd() * ATLAS_TILE + variant * 7) % ATLAS_TILE;
+    ctx.fillRect(sx, sy, 1.5, 1.5);
   }
+}
+
+function paintWaterFrameTile(ctx: CanvasRenderingContext2D, mask: number, variant: number): void {
+  const pal = PALETTES.water;
+  const T = ATLAS_TILE;
+  if (mask === 15) {
+    const grad = ctx.createLinearGradient(0, 0, T, T);
+    grad.addColorStop(0, pal.base);
+    grad.addColorStop(1, pal.baseDark);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, T, T);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, T, T);
+    ctx.clip();
+    paintWaterTexture(ctx, mask, 4, variant);
+    ctx.restore();
+    return;
+  }
+  // 非满格掩码沿用同一形状，只替换纹理相位，保证接头几何在动画中完全不变。
+  const outline = connectedPath(mask, 11.5, 12.5, 2);
+  ctx.fillStyle = pal.edge;
+  ctx.fill(outline);
+  const inner = connectedPath(mask, 9, 10, 0);
+  const grad = ctx.createLinearGradient(0, 0, T, T);
+  grad.addColorStop(0, pal.base);
+  grad.addColorStop(1, pal.baseDark);
+  ctx.fillStyle = grad;
+  ctx.fill(inner);
+  ctx.save();
+  ctx.clip(inner);
+  paintWaterTexture(ctx, mask, 4, variant);
+  ctx.restore();
+}
+
+/** 火把动画帧：透明背景，仅中央火焰；与水面同尺寸贴片，叠在上层合成。 */
+function paintTorchTile(ctx: CanvasRenderingContext2D, variant: number): void {
+  const T = ATLAS_TILE;
+  const C = T / 2;
+  // 木杆（两帧一致，使闪烁集中在火焰上）。
+  ctx.fillStyle = '#5a3d24';
+  ctx.fillRect(C - 1.5, C + 3, 3, 11);
+  ctx.fillStyle = '#3d2917';
+  ctx.fillRect(C - 1.5, C + 3, 1, 11);
+  // 火焰外焰 / 内焰：帧 1 更高更亮。
+  const flick = variant === 1;
+  const outerH = flick ? 15 : 11;
+  const outerW = flick ? 6.5 : 8;
+  ctx.fillStyle = flick ? 'rgba(255,150,40,0.95)' : 'rgba(232,110,30,0.95)';
+  ctx.beginPath();
+  ctx.ellipse(C, C - 3, outerW, outerH, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = flick ? '#ffd873' : '#ffb347';
+  ctx.beginPath();
+  ctx.ellipse(C, C - 2, outerW * 0.55, outerH * 0.62, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = flick ? '#fff4c2' : '#ffe08a';
+  ctx.beginPath();
+  ctx.ellipse(C, C - 1, outerW * 0.28, outerH * 0.32, 0, 0, Math.PI * 2);
+  ctx.fill();
 }
 
 function roundRect(
@@ -272,7 +347,7 @@ function paintConnectedTerrain(
   ctx.restore();
 }
 
-/** 生成默认图集（canvas + 元信息 + 4 个地形的完整 16 项映射）。 */
+/** 生成默认图集（canvas + 元信息 + 4 个地形的完整 16 项映射 + 水/火把动画帧）。 */
 export function createDefaultAtlas(): DefaultAtlasBundle {
   const canvas = document.createElement('canvas');
   canvas.width = ATLAS_COLS * ATLAS_TILE;
@@ -294,13 +369,57 @@ export function createDefaultAtlas(): DefaultAtlasBundle {
       paintConnectedTerrain(ctx, meta.id, mask);
       ctx.restore();
     }
+    if (meta.id === 'water') {
+      // 水分帧：第 4、5 行为动画帧 1、2；第 3 行（原静态水）即帧 0。
+      for (let variant = 1; variant < WATER_FRAME_ROWS.length; variant++) {
+        const rowIndex = WATER_FRAME_ROWS[variant];
+        for (let mask = 0; mask < 16; mask++) {
+          const ox = (mask % ATLAS_COLS) * ATLAS_TILE;
+          const oy = rowIndex * ATLAS_TILE;
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(ox, oy, ATLAS_TILE, ATLAS_TILE);
+          ctx.clip();
+          ctx.translate(ox, oy);
+          paintWaterFrameTile(ctx, mask, variant);
+          ctx.restore();
+        }
+      }
+    }
     return {
       id: meta.id,
       name: meta.name,
       color: meta.color,
-      // 默认布局：行内列号 == 掩码和。
-      mapping: Array.from({ length: 16 }, (_, mask) => row * ATLAS_COLS + mask),
+      // 默认布局：静态行内列号 == 掩码和；河水额外映射为 3 帧动画片段。
+      mapping:
+        meta.id === 'water'
+          ? waterAnimatedMapping()
+          : Array.from({ length: 16 }, (_, mask): MappingEntry => row * ATLAS_COLS + mask),
     };
+  });
+
+  // 火把的 2 帧（第 6、7 行，透明背景）。
+  for (let variant = 0; variant < TORCH_FRAME_ROWS.length; variant++) {
+    const rowIndex = TORCH_FRAME_ROWS[variant];
+    for (let mask = 0; mask < 16; mask++) {
+      const ox = (mask % ATLAS_COLS) * ATLAS_TILE;
+      const oy = rowIndex * ATLAS_TILE;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(ox, oy, ATLAS_TILE, ATLAS_TILE);
+      ctx.clip();
+      ctx.translate(ox, oy);
+      paintTorchTile(ctx, variant);
+      ctx.restore();
+    }
+  }
+
+  // 火把地形：所有掩码槽都指向同一个 2 帧快速片段（每帧 1 拍）。
+  terrains.push({
+    id: TORCH_TERRAIN_ID,
+    name: '火把（动画装饰）',
+    color: '#f5a623',
+    mapping: Array.from({ length: 16 }, () => torchClip()),
   });
 
   const dataUrl = canvas.toDataURL('image/png');
@@ -312,6 +431,31 @@ export function createDefaultAtlas(): DefaultAtlasBundle {
     dataUrl,
   };
   return { canvas, info, terrains };
+}
+
+/** 河水动画映射：每个掩码一个 3 帧片段，行 3/4/5 各一帧，每帧 4 拍（共 12 拍周期）。 */
+export function waterAnimatedMapping(): MappingEntry[] {
+  return Array.from({ length: 16 }, (_, mask): MappingEntry => ({
+    kind: 'clips',
+    id: `water#${mask}`,
+    clips: [
+      { frame: WATER_FRAME_ROWS[0] * ATLAS_COLS + mask, beats: WATER_BEATS },
+      { frame: WATER_FRAME_ROWS[1] * ATLAS_COLS + mask, beats: WATER_BEATS },
+      { frame: WATER_FRAME_ROWS[2] * ATLAS_COLS + mask, beats: WATER_BEATS },
+    ],
+  }));
+}
+
+/** 火把 animate clip：2 帧，每帧 1 拍（共 2 拍周期，快速闪动）。 */
+export function torchClip(): AnimClip {
+  return {
+    kind: 'clips',
+    id: 'torch',
+    clips: [
+      { frame: TORCH_FRAME_ROWS[0] * ATLAS_COLS, beats: TORCH_BEATS },
+      { frame: TORCH_FRAME_ROWS[1] * ATLAS_COLS, beats: TORCH_BEATS },
+    ],
+  };
 }
 
 /** 从 dataURL 加载为图像元素（用于重开工程 / 导入 JSON / 上传图集）。 */
@@ -363,13 +507,19 @@ export function createDemoProject(bundle: DefaultAtlasBundle): ProjectData {
   const grassCells: Record<string, string> = {};
   paintRect(grassCells, 'grass', -48, -36, 47, 35);
 
-  // 层 1：水塘（圆角簇，跨 x=-16 块边界）。
+  // 层 1：水塘（大片同相长帧水面，相间错开相位；跨 x=-16 块边界）。
   const waterCells: Record<string, string> = {};
   paintRect(waterCells, 'water', -20, 18, -14, 23);
   delete waterCells['-20,18'];
   delete waterCells['-14,18'];
   delete waterCells['-20,23'];
   delete waterCells['-14,23'];
+  // 相位阶梯：相邻列错开 1 拍，整片水呈缓慢行波而不是同一瞬间齐闪。
+  const waterPhases: Record<string, number> = {};
+  for (const key of Object.keys(waterCells)) {
+    const x = Number(key.slice(0, key.indexOf(',')));
+    waterPhases[key] = ((x + 20) % 4) - 2; // -2..1 的小整数偏移，含负数。
+  }
 
   // 层 2：石板广场 + 引道（引道末端 (8,-1) 与土路 (8,0) 异质相邻，绝不连接）。
   const stoneCells: Record<string, string> = {};
@@ -386,7 +536,24 @@ export function createDemoProject(bundle: DefaultAtlasBundle): ProjectData {
   paintSegment(roadCells, 'dirt', 24, 0, 24, 8);      // S6 右端断头分支
   paintSegment(roadCells, 'dirt', 16, -12, 30, -12);  // S7 顶部横支
 
-  // 层 4：跨层同类验证层（默认隐藏）。与道路层在 (16,0)/(17,0)/(16,-1) 重叠，
+  // 层 4：火把装饰层（少量、快速闪动）。沿主干道少量撒点，与大片慢水面形成对比。
+  const torchCells: Record<string, string> = {
+    '-30,1': TORCH_TERRAIN_ID,
+    '-12,1': TORCH_TERRAIN_ID,
+    '6,1': TORCH_TERRAIN_ID,
+    '18,-13': TORCH_TERRAIN_ID,
+    '25,1': TORCH_TERRAIN_ID,
+  };
+  // 火把相位各异：每个火焰独立闪动，但都由同一全局拍公式求值。
+  const torchPhases: Record<string, number> = {
+    '-30,1': 0,
+    '-12,1': 1,
+    '6,1': -1,
+    '18,-13': 3,
+    '25,1': -3,
+  };
+
+  // 层 5：跨层同类验证层（默认隐藏）。与道路层在 (16,0)/(17,0)/(16,-1) 重叠，
   // 但掩码只在本层三格之间计算，绝不会把下层道路当邻居。
   const crossLayerCells: Record<string, string> = {
     '16,0': 'dirt',
@@ -396,18 +563,30 @@ export function createDemoProject(bundle: DefaultAtlasBundle): ProjectData {
 
   return {
     format: 'ortho-tile-scene',
-    formatVersion: 1,
+    formatVersion: 2,
     id: 'demo-crosschunk-verification',
-    name: '跨块验证工程（拐弯·边界擦除·反复平移）',
+    name: '跨块验证工程（拐弯·边界擦除·反复平移·动画）',
     createdAt: now,
     updatedAt: now,
+    timeTick: 0,
+    timePlaying: true,
     atlas: bundle.info,
-    terrains: bundle.terrains.map((t) => ({ ...t, mapping: [...t.mapping] })),
+    terrains: bundle.terrains.map((t) => ({
+      ...t,
+      mapping: t.mapping.map((m): MappingEntry =>
+        typeof m === 'number'
+          ? m
+          : m.kind === 'clips'
+            ? { kind: 'clips', id: m.id, clips: m.clips.map((f) => ({ ...f })) }
+            : { kind: 'frames', id: m.id, frames: m.frames.map((f) => ({ ...f })) },
+      ),
+    })),
     layers: [
       { id: 'layer-grass-base', name: '草地基底', visible: true, opacity: 1, cells: grassCells },
-      { id: 'layer-water-pond', name: '河水塘', visible: true, opacity: 0.95, cells: waterCells },
+      { id: 'layer-water-pond', name: '河水塘（慢·长帧动画）', visible: true, opacity: 0.95, cells: waterCells, phases: waterPhases },
       { id: 'layer-stone-plaza', name: '石板广场', visible: true, opacity: 1, cells: stoneCells },
       { id: 'layer-road-main', name: '泥土主干道', visible: true, opacity: 1, cells: roadCells },
+      { id: 'layer-torch', name: '火把（快·短帧动画）', visible: true, opacity: 1, cells: torchCells, phases: torchPhases },
       { id: 'layer-crosscheck', name: '跨层同类验证（默认隐藏）', visible: false, opacity: 1, cells: crossLayerCells },
     ],
   };
